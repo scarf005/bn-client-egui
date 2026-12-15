@@ -108,6 +108,8 @@ pub struct GameLayout<M> {
 
 pub struct App<M: GameModel> {
     game_layout: Option<GameLayout<M>>,
+    /// Keep the avatar visible when the engine clips the view at a world edge.
+    avatar_in_view: bool,
     pub model: M,
     cursor: Pos,
     /// Absolute square the map's right-click menu was opened on; its actions are about it while the view scrolls.
@@ -186,6 +188,7 @@ impl<M: GameModel> App<M> {
         let cursor = model.player();
         Self {
             game_layout: None,
+            avatar_in_view: false,
             model,
             cursor,
             menu_cell: cursor,
@@ -230,6 +233,13 @@ impl<M: GameModel> App<M> {
 
     pub fn with_game_layout(mut self, layout: GameLayout<M>) -> Self {
         self.game_layout = Some(layout);
+        self
+    }
+
+    /// Centre the flat square map on the avatar as far as its edges allow.
+    /// An axis that fits in the available space stays centred.
+    pub fn with_avatar_in_view(mut self) -> Self {
+        self.avatar_in_view = true;
         self
     }
 

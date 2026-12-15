@@ -2,7 +2,9 @@
 #[path = "hud.rs"]
 mod hud;
 pub fn app(model: ExpGameModel) -> bn_client_egui::App<ExpGameModel> {
-    bn_client_egui::App::new(model).with_game_layout(hud::layout())
+    bn_client_egui::App::new(model)
+        .with_game_layout(hud::layout())
+        .with_avatar_in_view()
 }
 
 use bn_client_core::sidebar::{Line, Span};

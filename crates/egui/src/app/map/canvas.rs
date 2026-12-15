@@ -3,6 +3,31 @@
 
 use super::*;
 
+/// The squares of the flat square map and the room that cuts them.
+pub(super) struct FlatSquares {
+    pub(super) room: egui::Rect,
+    /// A square's side in points.
+    pub(super) cell_px: f32,
+    /// The view's squares across and down.
+    pub(super) size: Pos,
+    /// The square to follow. Without one, the view stays centred.
+    pub(super) follow: Option<Pos>,
+}
+
+impl FlatSquares {
+    /// Where the squares lie. The view is centred in the room. Along an axis where it reaches past the room, the
+    /// followed square takes the middle instead, as far as the squares still fill the room.
+    pub(super) fn rect(&self) -> egui::Rect {
+        let extent = egui::vec2(self.size.x as f32, self.size.y as f32) * self.cell_px;
+        let shift = self.follow.map_or(egui::Vec2::ZERO, |at| {
+            let middle = egui::vec2(at.x as f32 + 0.5, at.y as f32 + 0.5) * self.cell_px;
+            let past = ((extent - self.room.size()) * 0.5).max(egui::Vec2::ZERO);
+            (extent * 0.5 - middle).clamp(-past, past)
+        });
+        egui::Rect::from_center_size(self.room.center() + shift, extent)
+    }
+}
+
 /// Where the map lies on the screen this frame.
 pub(super) struct Canvas {
     /// The area the map lays out in; the flat squares may reach past the room, which cuts them.
@@ -263,6 +288,108 @@ mod tests {
                 up: 0,
             })
             .collect()
+    }
+
+    /// The room of the map in a 1120 by 720 window beside the 352 points of the sidebar.
+    const ROOM: egui::Rect = egui::Rect {
+        min: egui::Pos2::ZERO,
+        max: egui::pos2(768.0, 720.0),
+    };
+
+    fn squares(flat: FlatSquares) -> Canvas {
+        Canvas {
+            rect: flat.rect(),
+            cell_px: flat.cell_px,
+            size: flat.size,
+            ..canvas(None)
+        }
+    }
+
+    fn centred(cell_px: f32, (x, y): (i32, i32)) -> egui::Rect {
+        egui::Rect::from_center_size(ROOM.center(), egui::vec2(x as f32, y as f32) * cell_px)
+    }
+
+    #[test]
+    fn a_view_cut_above_the_avatar_shows_it_under_the_rooms_top_edge() {
+        // The avatar at (254, 6) in the view from (223, 0): the middle row, 19, is not its own.
+        let canvas = squares(FlatSquares {
+            room: ROOM,
+            cell_px: 32.0,
+            size: Pos { x: 63, y: 38 },
+            follow: Some(Pos { x: 31, y: 6 }),
+        });
+        assert_eq!(canvas.rect.min, egui::pos2(-624.0, 0.0));
+        let avatar = canvas.rect(Pos { x: 31, y: 6 });
+        assert_eq!(avatar.min, egui::pos2(368.0, 192.0));
+        // The pointer finds the square drawn under it.
+        let under = |x, y| canvas.square_at(egui::pos2(x, y), None);
+        assert_eq!(under(384.0, 208.0), Pos { x: 31, y: 6 });
+        assert_eq!(under(576.0, 208.0), Pos { x: 37, y: 6 });
+    }
+
+    #[test]
+    fn the_avatar_is_seen_and_the_room_filled_at_every_edge_and_corner() {
+        // A view reaches 31 squares either way from the avatar and ends at the world's: its length and the
+        // avatar's square along one axis, from the first edge over the middle to the last one.
+        let axis = [0, 6, 20, 31].map(|before| (before + 32, before));
+        let axis = axis
+            .into_iter()
+            .chain([20, 6, 0].map(|after| (32 + after, 31)));
+        let axis = axis.collect::<Vec<_>>();
+        for cell_px in [5.0, 16.0, 32.0, 39.0625, 400.0] {
+            for (&(cols, x), &(rows, y)) in
+                axis.iter().flat_map(|a| axis.iter().map(move |b| (a, b)))
+            {
+                let canvas = squares(FlatSquares {
+                    room: ROOM,
+                    cell_px,
+                    size: Pos { x: cols, y: rows },
+                    follow: Some(Pos { x, y }),
+                });
+                let case = format!(
+                    "({x}, {y}) of {cols}x{rows} at {cell_px}: {:?}",
+                    canvas.rect
+                );
+                let avatar = canvas.rect(Pos { x, y });
+                assert!(ROOM.expand(0.01).contains_rect(avatar), "{case}");
+                assert_eq!(
+                    canvas.square_at(avatar.center(), None),
+                    Pos { x, y },
+                    "{case}"
+                );
+                let middle = centred(cell_px, (cols, rows));
+                for i in 0..2 {
+                    if canvas.rect.size()[i] > ROOM.size()[i] {
+                        assert!(canvas.rect.min[i] <= ROOM.min[i] + 0.01, "{case}");
+                        assert!(canvas.rect.max[i] >= ROOM.max[i] - 0.01, "{case}");
+                    } else {
+                        assert_eq!(canvas.rect.min[i], middle.min[i], "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_around_the_avatar_and_one_that_fits_stay_centred() {
+        for cell_px in [5.368_709, 16.0, 31.25, 32.0, 48.828_125, 1136.868_4] {
+            let whole = squares(FlatSquares {
+                room: ROOM,
+                cell_px,
+                size: Pos { x: 63, y: 63 },
+                follow: Some(Pos { x: 31, y: 31 }),
+            });
+            assert_eq!(whole.rect, centred(cell_px, (63, 63)), "{cell_px}");
+        }
+        for (x, y) in [(0, 0), (4, 6), (8, 0)] {
+            let small = squares(FlatSquares {
+                room: ROOM,
+                cell_px: 32.0,
+                size: Pos { x: 9, y: 7 },
+                follow: Some(Pos { x, y }),
+            });
+            assert_eq!(small.rect, centred(32.0, (9, 7)), "({x}, {y})");
+        }
     }
 
     #[test]

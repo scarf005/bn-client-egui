@@ -524,13 +524,19 @@ while IFS= read -r line; do
 done
 "#;
 
+/// A view of grass the stand-in server answers with.
 #[cfg(unix)]
-#[test]
-fn a_map_click_sends_one_absolute_travel_target() {
-    use serde_json::{Value, json};
-    use std::os::unix::fs::PermissionsExt;
+struct Grass {
+    revision: u64,
+    origin: [i32; 3],
+    size: Pos,
+    /// The view square the player stands on.
+    player: Pos,
+}
 
-    const SIZE: Pos = Pos { x: 9, y: 7 };
+#[cfg(unix)]
+fn desktop(view: &Grass) -> String {
+    use serde_json::{Value, json};
     let labels = [
         "inventory",
         "character",
@@ -551,35 +557,149 @@ fn a_map_click_sends_one_absolute_travel_target() {
     ]
     .map(|key| (key.to_owned(), json!(key)));
     let labels = Value::Object(labels.into_iter().collect());
-    let step = json!({"kind":"Move","delta":[1,0,0]});
-    let frame = |revision: u64, origin: [i32; 3]| {
-        let [x, y, z] = origin;
-        let frame = json!({"frame":{
-            "session":"click","actor":"player","epoch":3,"revision":revision,
-            "position":[x + SIZE.x / 2, y + SIZE.y / 2, z],
-            "viewport":{"origin":origin,"rows":vec![".".repeat(SIZE.x as usize); SIZE.y as usize],
-                "palette":{".":"t_grass"},"actors":[],"inventory":null},
-            "bindings":[{"id":"RIGHT","name":"East","keys":["l"],"action":step}],
-            "readouts":{},"history":[],"bearings":[],"status":[],"character":[],"carried":[],
-            "terrain_below":{},"labels":labels
-        }});
-        format!("{frame}\n")
-    };
-    let dir = crate::common::scratch("exp-click");
-    // The first view straddles x = 0, the second lies elsewhere, both below ground.
-    std::fs::write(dir.join("before"), frame(7, [-5, 120, -2])).unwrap();
-    std::fs::write(dir.join("after"), frame(8, [-9, 117, -2])).unwrap();
+    let Grass { origin, size, .. } = view;
+    let [x, y, z] = origin;
+    let frame = json!({"frame":{
+        "session":"click","actor":"player","epoch":3,"revision":view.revision,
+        "position":[x + view.player.x, y + view.player.y, z],
+        "viewport":{"origin":origin,"rows":vec![".".repeat(size.x as usize); size.y as usize],
+            "palette":{".":"t_grass"},"actors":[],"inventory":null},
+        "bindings":[{"id":"RIGHT","name":"East","keys":["l"],
+            "action":{"kind":"Move","delta":[1,0,0]}}],
+        "readouts":{},"history":[],"bearings":[],"status":[],"character":[],"carried":[],
+        "terrain_below":{},"labels":labels
+    }});
+    format!("{frame}\n")
+}
+
+#[cfg(unix)]
+struct StandIn<'a> {
+    /// Where the server keeps its files.
+    dir: &'a std::path::Path,
+    /// The size of the client's window.
+    window: egui::Vec2,
+    /// What the server shows before and after it accepts an action.
+    views: [Grass; 2],
+}
+
+/// The client on the stand-in server.
+#[cfg(unix)]
+fn open_stand_in(stand_in: StandIn) -> H {
+    use std::os::unix::fs::PermissionsExt;
+    let StandIn { dir, window, views } = stand_in;
+    for (name, view) in ["before", "after"].iter().zip(&views) {
+        std::fs::write(dir.join(name), desktop(view)).unwrap();
+    }
     let server = dir.join("server");
     std::fs::write(&server, RECORDER).unwrap();
     std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
     let model = ExpGameModel::connect(&server, &dir.join("unused"), None).unwrap();
-    let mut h: H = Harness::builder()
-        .with_size(egui::vec2(1440., 960.))
-        .build_ui_state(
-            |ui, app: &mut App<ExpGameModel>| app.show(ui),
-            model::app(model),
-        );
+    let mut h: H = Harness::builder().with_size(window).build_ui_state(
+        |ui, app: &mut App<ExpGameModel>| app.show(ui),
+        model::app(model),
+    );
     h.run_steps(4);
+    h
+}
+
+/// The requests the stand-in server in `dir` was sent after the first view.
+#[cfg(unix)]
+fn recorded(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(dir.join("sent"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_view_cut_at_the_worlds_edge_keeps_the_player_on_the_screen() {
+    let dir = crate::common::scratch("exp-edge");
+    // The player at (254, 6) sees 31 squares either way, but the world starts at y = 0. Then one amid the world.
+    let cut = Grass {
+        revision: 7,
+        origin: [223, 0, 0],
+        size: Pos { x: 63, y: 38 },
+        player: Pos { x: 31, y: 6 },
+    };
+    let whole = Grass {
+        revision: 8,
+        origin: [223, 50, 0],
+        size: Pos { x: 63, y: 63 },
+        player: Pos { x: 31, y: 31 },
+    };
+    let mut h = open_stand_in(StandIn {
+        dir: &dir,
+        window: egui::vec2(1120., 720.),
+        views: [cut, whole],
+    });
+    // Three steps closer, the 16 point squares of the ASCII map are about as large as those of a 32 pixel tileset.
+    let room = h.get_by_label("Map").rect();
+    h.hover_at(room.center());
+    h.run_steps(2);
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 3.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(3);
+
+    let layout = |h: &H| {
+        let model = &h.state().model;
+        let (map, me) = (h.state().map_squares().unwrap(), model.player());
+        let cell = map.width() / model.size().x as f32;
+        assert!((cell - 31.25).abs() < 0.01, "{cell}");
+        let me = map.min + egui::vec2(me.x as f32, me.y as f32) * cell;
+        let me = egui::Rect::from_min_size(me, egui::Vec2::splat(cell));
+        (h.get_by_label("Map").rect(), map, me)
+    };
+    let (room, map, me) = layout(&h);
+    assert!(room.contains_rect(me), "{me:?} in {room:?}");
+    assert!(
+        map.expand(0.01).contains_rect(room),
+        "{map:?} fills {room:?}"
+    );
+    assert!((map.top() - room.top()).abs() < 0.01, "{map:?} in {room:?}");
+    assert!((me.center().x - room.center().x).abs() < 0.01, "{me:?}");
+
+    // What the pointer names and what a click asks for is the square under it.
+    let at = Pos { x: 37, y: 6 };
+    click_square(&mut h, at);
+    settle(&mut h);
+    h.get_by_label_contains("Cursor (260, 6)");
+    click_square(&mut h, at);
+    settle(&mut h);
+    let target = serde_json::json!({"kind":"Travel","target":[260, 6, 0]});
+    let sent = recorded(&dir);
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|r| r["action"] == target), "{sent:?}");
+
+    let (room, _, me) = layout(&h);
+    assert_eq!(h.state().model.player(), Pos { x: 31, y: 31 });
+    assert!(me.center().distance(room.center()) < 0.01, "{me:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_map_click_sends_one_absolute_travel_target() {
+    use serde_json::json;
+
+    const SIZE: Pos = Pos { x: 9, y: 7 };
+    let dir = crate::common::scratch("exp-click");
+    let view = |revision, origin| Grass {
+        revision,
+        origin,
+        size: SIZE,
+        player: Pos { x: 4, y: 3 },
+    };
+    // The first view straddles x = 0, the second lies elsewhere, both below ground.
+    let mut h = open_stand_in(StandIn {
+        dir: &dir,
+        window: egui::vec2(1440., 960.),
+        views: [view(7, [-5, 120, -2]), view(8, [-9, 117, -2])],
+    });
 
     let click = |h: &mut H, at: Pos| {
         click_square(h, at);
@@ -618,11 +738,7 @@ fn a_map_click_sends_one_absolute_travel_target() {
     assert_eq!([first, second], [Some(sent_to); 2]);
     assert_eq!(h.state().marker(), None);
 
-    let sent: Vec<Value> = std::fs::read_to_string(dir.join("sent"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let sent = recorded(&dir);
     let travel = |target: [i32; 3]| json!({"kind":"Travel","target":target});
     let actions: Vec<_> = sent.iter().map(|r| r["action"].clone()).collect();
     assert_eq!(
@@ -632,7 +748,7 @@ fn a_map_click_sends_one_absolute_travel_target() {
             travel([-5, 120, -2]),
             travel([-1, 123, -2]),
             travel([-8, 119, -2]),
-            step,
+            json!({"kind":"Move","delta":[1,0,0]}),
         ]
     );
     let revisions: Vec<_> = sent.iter().map(|r| r["expect_revision"].clone()).collect();

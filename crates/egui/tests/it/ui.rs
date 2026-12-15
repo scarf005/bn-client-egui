@@ -252,6 +252,27 @@ fn shrinking_map_takes_the_pointer_off_it_and_the_cursor_back_to_the_player() {
 }
 
 #[test]
+fn a_view_the_engine_moved_off_the_player_stays_in_the_middle_of_the_room() {
+    let mut h = harness();
+    h.hover_at(h.get_by_label("Map").rect().center());
+    h.run_steps(2);
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 5.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(3);
+    let (room, map) = (
+        h.get_by_label("Map").rect(),
+        h.state().map_squares().unwrap(),
+    );
+    assert!(map.contains_rect(room), "{map:?} reaches past {room:?}");
+    assert_eq!(h.state().model.player(), Pos { x: 5, y: 5 });
+    assert!(map.center().distance(room.center()) < 0.01, "{map:?}");
+}
+
+#[test]
 fn context_menu_entries_have_menu_item_role() {
     use egui::accesskit::Role;
     let mut h = harness();

@@ -134,13 +134,20 @@ impl<M: GameModel> App<M> {
                 width: cell_px,
                 ratio: t.tile.1 as f32 / t.tile.0 as f32,
             });
-        // The flat squares are laid out around the middle one, the avatar's, and cut at the room's edges.
-        let grid = egui::Rect::from_center_size(
-            response.rect.center(),
-            egui::vec2(size.x as f32, size.y as f32) * cell_px,
-        );
+        // The flat squares are laid out around the middle one and cut at the room's edges. It is the avatar's unless
+        // the engine looks elsewhere or cuts its view at the world's edge.
+        let grid = FlatSquares {
+            room: response.rect,
+            cell_px,
+            size,
+            follow: self.avatar_in_view.then_some(player),
+        };
         let canvas = Canvas {
-            rect: if three || tilted { response.rect } else { grid },
+            rect: if three || tilted {
+                response.rect
+            } else {
+                grid.rect()
+            },
             cell_px,
             size,
             view,
