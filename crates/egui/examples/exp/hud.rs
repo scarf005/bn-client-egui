@@ -460,7 +460,7 @@ fn panel(ui: &mut Ui, model: &mut ExpGameModel, kind: PanelKind) {
                 painter.with_clip_rect(name).text(
                     rect.left_center(),
                     Align2::LEFT_CENTER,
-                    &item.name,
+                    gear.row_name(),
                     MONO,
                     Color::WHITE,
                 );
@@ -476,7 +476,7 @@ fn panel(ui: &mut Ui, model: &mut ExpGameModel, kind: PanelKind) {
                     egui::WidgetInfo::labeled(
                         egui::WidgetType::Button,
                         true,
-                        format!("{verb} {}", item.name),
+                        format!("{verb} {}", gear.row_name()),
                     )
                 });
                 if res.clicked() {
@@ -502,7 +502,10 @@ fn panel(ui: &mut Ui, model: &mut ExpGameModel, kind: PanelKind) {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::tests::scene, *};
+    use super::{
+        super::tests::{labelled, scene, stocked},
+        *,
+    };
     use egui_kittest::{Harness, kittest::Queryable};
     use serde_json::{Value, json};
     use std::sync::{Arc, mpsc};
@@ -728,6 +731,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pickup_rows_show_their_labels_and_take_by_id() {
+        let mut model = model(&json!({}));
+        model.scene = Arc::new(scene(stocked(&labelled()), None));
+        let (tx, requests) = mpsc::sync_channel(1);
+        model.tx = tx;
+        let mut h = Harness::builder()
+            .with_size(WIDE.0)
+            .build_ui(move |ui| panel(ui, &mut model, PanelKind::Inventory));
+        h.run_steps(3);
+
+        // Four rows within reach, then the carried and the worn one.
+        let mut names = runs(&h, WIDE);
+        names.retain(|r| r.text.ends_with("Rock") || r.text == "unused");
+        let names: Vec<_> = names.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            names,
+            ["[NE] Rock", "[S] Rock", "Rock", "Rock", "Rock", "Rock"]
+        );
+        h.get_by_label("take [NE] Rock");
+        assert_eq!(h.get_all_by_label("take Rock").count(), 2);
+        h.get_by_label("drop Rock");
+
+        h.get_by_label("take [S] Rock").click();
+        h.run_steps(3);
+        let (request, _) = requests.try_recv().unwrap();
+        assert_eq!(request["action"], json!({"kind":"TakeItem","id":"stone-2"}));
     }
 
     /// The sheet of a session: label and value as the server words them.

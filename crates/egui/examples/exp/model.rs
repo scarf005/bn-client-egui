@@ -131,7 +131,20 @@ struct Gear {
     type_id: Option<String>,
     ground: Option<[i32; 3]>,
     can_take: bool,
+    /// The engine's text for the row that picks this up, which tells alike items nearby apart.
+    pickup_label: Option<String>,
 }
+
+impl Gear {
+    /// What its row in a list is called. Everything but a pickup row goes by the item's own name.
+    fn row_name(&self) -> &str {
+        match &self.pickup_label {
+            Some(label) if self.can_take => label,
+            _ => &self.item.name,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Item {
     id: String,
@@ -574,7 +587,7 @@ impl Scene {
             } else {
                 &mut inventory
             };
-            list.names.push(item.name.clone());
+            list.names.push(gear.row_name().to_owned());
             list.ids.push(item.id.clone());
             let mut cell = Cell::default();
             push(&mut cell, sprite, &item.name);
@@ -1533,7 +1546,7 @@ mod tests {
     }
 
     /// `frame` with these inventory entries.
-    fn stocked(items: &[Value]) -> Value {
+    pub(super) fn stocked(items: &[Value]) -> Value {
         json!({"viewport":{"origin":[0, 0, 0],"rows":["ABC"],"actors":[],
             "inventory":{"items":items},
             "palette":{"A":"t_grate","B":"t_soil","C":"t_floor"}}})
@@ -1547,8 +1560,57 @@ mod tests {
 
     const SOIL: Option<[i32; 3]> = Some([1, 0, 0]);
 
+    /// Rocks `stone-1` to `stone-7`. The first two of the four within reach have a pickup label. So do
+    /// the last three, which cannot be picked up: one out of reach, one carried and one worn.
+    pub(super) fn labelled() -> Vec<Value> {
+        let label = |mut gear: Value, label: Value| {
+            gear["pickup_label"] = label;
+            gear
+        };
+        let mut distant = rock("stone-5", Some([0, 0, 0]));
+        distant["can_take"] = json!(false);
+        let mut worn = rock("stone-7", None);
+        worn["item"]["worn"] = json!(true);
+        vec![
+            label(rock("stone-1", SOIL), json!("[NE] Rock")),
+            label(rock("stone-2", SOIL), json!("[S] Rock")),
+            rock("stone-3", SOIL),
+            label(rock("stone-4", SOIL), Value::Null),
+            label(distant, json!("unused")),
+            label(rock("stone-6", None), json!("unused")),
+            label(worn, json!("unused")),
+        ]
+    }
+
     fn layer_ids(cell: &Cell) -> Vec<&str> {
         cell.layers.iter().map(|l| l.id.as_str()).collect()
+    }
+
+    #[test]
+    fn pickup_labels_name_only_the_rows_within_reach() {
+        let mut items = labelled();
+        let shown = scene(stocked(&items), None);
+        assert_eq!(
+            shown.ground.names,
+            ["[NE] Rock", "[S] Rock", "Rock", "Rock"]
+        );
+        assert_eq!(
+            shown.ground.ids,
+            ["stone-1", "stone-2", "stone-3", "stone-4"]
+        );
+        assert_eq!(shown.inventory.names, ["Rock"]);
+        assert_eq!(shown.inventory.ids, ["stone-6"]);
+
+        // The map, the sprites and the ids are those of a frame without labels.
+        for gear in &mut items {
+            gear.as_object_mut().unwrap().remove("pickup_label");
+        }
+        let plain = scene(stocked(&items), None);
+        assert_eq!(plain.ground.names, ["Rock"; 4]);
+        assert_eq!(plain.ground.ids, shown.ground.ids);
+        assert_eq!(plain.ground.cells, shown.ground.cells);
+        assert_eq!(plain.cells, shown.cells);
+        assert_eq!(shown.cells[1].desc, "Rock");
     }
 
     #[test]
