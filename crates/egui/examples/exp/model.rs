@@ -73,7 +73,7 @@ struct View {
     inventory: Option<Inventory>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 struct Actor {
     id: u32,
     role: String,
@@ -100,6 +100,7 @@ struct Server {
     child: Child,
     reader: BufReader<ChildStdout>,
     counter: u64,
+    previous: Option<Arc<Scene>>,
 }
 
 impl Drop for Server {
@@ -110,7 +111,7 @@ impl Drop for Server {
 }
 
 impl Server {
-    fn ask(&mut self, req: Value) -> io::Result<Value> {
+    fn exchange(&mut self, req: Value) -> io::Result<Vec<u8>> {
         let writer = self.child.stdin.as_mut().unwrap();
         serde_json::to_writer(&mut *writer, &req)?;
         writer.write_all(b"\n")?;
@@ -126,15 +127,28 @@ impl Server {
                 "incomplete server reply",
             ));
         }
-        Ok(serde_json::from_slice(&line)?)
+        Ok(line)
     }
 
-    fn view(&mut self) -> io::Result<Scene> {
-        let mut reply = self.ask(json!({"op":"Desktop","radius":31}))?;
-        if reply["status"] != "Desktop" {
-            return Err(io::Error::other(reply.to_string()));
+    fn ask(&mut self, request: Value) -> io::Result<Value> {
+        Ok(serde_json::from_slice(&self.exchange(request)?)?)
+    }
+
+    fn view(&mut self) -> io::Result<Arc<Scene>> {
+        #[derive(Deserialize)]
+        struct Desktop {
+            frame: Option<Frame>,
+            detail: Option<String>,
         }
-        Scene::from_frame(serde_json::from_value(reply["frame"].take())?)
+        let bytes = self.exchange(json!({"op":"Desktop","radius":31}))?;
+        // Decode straight from the wire, avoiding a second tree of JSON objects for every actor.
+        let reply: Desktop = serde_json::from_slice(&bytes)?;
+        let frame = reply
+            .frame
+            .ok_or_else(|| io::Error::other(reply.detail.unwrap_or_default()))?;
+        let scene = Arc::new(Scene::from_frame(frame, self.previous.as_deref())?);
+        self.previous = Some(scene.clone());
+        Ok(scene)
     }
 
     fn send(&mut self, mut request: Value) -> io::Result<Update> {
@@ -168,7 +182,7 @@ impl Server {
                 )
             })
             .collect();
-        Ok(Update::Scene(Box::new(self.view()?), messages))
+        Ok(Update::Scene(self.view()?, messages))
     }
 }
 
@@ -182,7 +196,10 @@ struct Items {
 struct Scene {
     frame: Frame,
     size: Pos,
-    cells: Vec<Cell>,
+    cells: Vec<Arc<Cell>>,
+    actor_at: Vec<Option<usize>>,
+    dynamic: Vec<bool>,
+    terrain: Vec<char>,
     inventory: Items,
     ground: Items,
     sheet: Screen,
@@ -238,7 +255,12 @@ fn push(cell: &mut Cell, layer: Layer, desc: &str) {
 }
 
 impl Scene {
-    fn from_frame(frame: Frame) -> io::Result<Self> {
+    fn index(&self, p: Pos) -> Option<usize> {
+        ((0..self.size.x).contains(&p.x) && (0..self.size.y).contains(&p.y))
+            .then(|| (p.y * self.size.x + p.x) as usize)
+    }
+
+    fn from_frame(frame: Frame, previous: Option<&Scene>) -> io::Result<Self> {
         let v = &frame.viewport;
         let labels = &frame.labels;
         for key in [
@@ -269,12 +291,56 @@ impl Scene {
             }
             Ok((p.y * size.x + p.x) as usize)
         };
-        let mut cells = Vec::with_capacity((size.x * size.y) as usize);
+        // A cell is reusable only at the same absolute position, with identical terrain,
+        // actor and palette. Rebuild player and dropped-item squares on both sides of
+        // a move, including a rewind. Only the preceding view is retained.
+        let previous = previous.filter(|p| {
+            p.frame.viewport.origin[2] == v.origin[2]
+                && p.frame.viewport.palette == v.palette
+                && p.frame.terrain_below == frame.terrain_below
+                && p.frame.labels == frame.labels
+                && p.frame.epoch == frame.epoch
+        });
+        let count = (size.x * size.y) as usize;
+        let mut actor_at = vec![None; count];
+        for (i, actor) in v.actors.iter().enumerate() {
+            actor_at[index(actor.position)?] = Some(i);
+        }
+        let mut dynamic = vec![false; count];
+        dynamic[index(frame.position)?] = true;
+        for at in v
+            .inventory
+            .iter()
+            .flat_map(|inv| &inv.items)
+            .filter_map(|g| g.ground)
+        {
+            dynamic[index(at)?] = true;
+        }
+        let mut reused = vec![false; count];
+        let mut cells = Vec::with_capacity(count);
         for (y, row) in v.rows.iter().enumerate() {
             if row.chars().count() != size.x as usize {
                 return Err(io::Error::other("ragged viewport"));
             }
             for (x, ch) in row.chars().enumerate() {
+                let here = cells.len();
+                let abs = xy(v.origin)
+                    + Pos {
+                        x: x as i32,
+                        y: y as i32,
+                    };
+                if !dynamic[here]
+                    && let Some(old) = previous
+                    && let Some(i) = old.index(abs - xy(old.frame.viewport.origin))
+                    && !old.dynamic[i]
+                    && old.terrain[i] == ch
+                    && old.actor_at[i].map(|k| &old.frame.viewport.actors[k])
+                        == actor_at[here].map(|k| &v.actors[k])
+                {
+                    cells.push(old.cells[i].clone());
+                    reused[here] = true;
+                    continue;
+                }
                 let id = v
                     .palette
                     .get(&ch)
@@ -298,7 +364,7 @@ impl Scene {
                 terrain.seed =
                     (v.origin[0] as u32 + x as u32) ^ ((v.origin[1] as u32 + y as u32) << 16);
                 push(&mut cell, terrain, id);
-                cells.push(cell);
+                cells.push(Arc::new(cell));
             }
         }
         let mut inventory = Items::default();
@@ -309,7 +375,11 @@ impl Scene {
             let mut sprite = layer(&item.id, '*', Rgb(211, 156, 55));
             sprite.item = true;
             if let Some(at) = gear.ground {
-                push(&mut cells[index(at)?], sprite.clone(), &item.name);
+                push(
+                    Arc::make_mut(&mut cells[index(at)?]),
+                    sprite.clone(),
+                    &item.name,
+                );
                 if !gear.can_take {
                     continue;
                 }
@@ -329,26 +399,26 @@ impl Scene {
             list.cells.push(cell);
         }
         for actor in &v.actors {
+            let i = index(actor.position)?;
+            if reused[i] {
+                continue;
+            }
+            let cell = Arc::make_mut(&mut cells[i]);
             let (id, glyph, color) = match actor.role.as_str() {
                 "Npc" => ("npc_male", '@', Rgb(98, 190, 240)),
                 _ => ("mon_dog", 'd', Rgb(205, 125, 88)),
             };
             let mut sprite = layer(id, glyph, color);
             sprite.creature = true;
-            push(
-                &mut cells[index(actor.position)?],
-                sprite,
-                labels.get(&actor.role).unwrap_or(&actor.role),
-            );
+            push(cell, sprite, labels.get(&actor.role).unwrap_or(&actor.role));
             if actor.role == "Npc" {
                 // Cosmetic clothing variants only. They never enter the inventory.
                 let coat = ["hoodie", "jacket_light", "jacket_leather"][actor.id as usize % 3];
-                cells[index(actor.position)?]
-                    .layers
+                cell.layers
                     .extend(["jeans", "boots", "tshirt", coat, "hat_ball"].map(worn));
             }
         }
-        let player = &mut cells[index(frame.position)?];
+        let player = Arc::make_mut(&mut cells[index(frame.position)?]);
         let mut sprite = layer("player_male", '@', Rgb(248, 210, 75));
         sprite.creature = true;
         push(player, sprite, &labels["player"]);
@@ -366,10 +436,14 @@ impl Scene {
             label("mass"),
             &frame.carried,
         )?;
+        let terrain = v.rows.iter().flat_map(|r| r.chars()).collect();
         Ok(Self {
             frame,
             size,
             cells,
+            actor_at,
+            dynamic,
+            terrain,
             inventory,
             ground,
             sheet,
@@ -379,12 +453,12 @@ impl Scene {
 }
 
 enum Update {
-    Scene(Box<Scene>, Vec<String>),
+    Scene(Arc<Scene>, Vec<String>),
     Rejected(String),
 }
 
 pub struct ExpGameModel {
-    scene: Scene,
+    scene: Arc<Scene>,
     tx: mpsc::SyncSender<(Value, Waker)>,
     rx: mpsc::Receiver<io::Result<Update>>,
     wake: Waker,
@@ -406,6 +480,7 @@ impl ExpGameModel {
             child,
             reader,
             counter: 0,
+            previous: None,
         };
         let hello = server.ask(json!({"op":"Hello"}))?;
         if hello["version"] != 1 {
@@ -488,7 +563,7 @@ impl GameModel for ExpGameModel {
         match update {
             Ok(Update::Rejected(error)) => self.say(error),
             Ok(Update::Scene(scene, messages)) => {
-                self.scene = *scene;
+                self.scene = scene;
                 for message in messages {
                     self.say(message);
                 }
@@ -577,10 +652,13 @@ impl GameModel for ExpGameModel {
         xy(self.scene.frame.position) - self.origin()
     }
     fn cell(&self, at: Pos) -> Cell {
-        if !(0..self.size().x).contains(&at.x) || !(0..self.size().y).contains(&at.y) {
-            return Cell::default();
+        self.render_cell(at).into_owned()
+    }
+    fn render_cell(&self, at: Pos) -> std::borrow::Cow<'_, Cell> {
+        match self.scene.index(at) {
+            Some(i) => std::borrow::Cow::Borrowed(&self.scene.cells[i]),
+            None => std::borrow::Cow::Owned(Cell::default()),
         }
-        self.scene.cells[(at.y * self.size().x + at.x) as usize].clone()
     }
     fn sidebar(&self) -> Vec<Line> {
         self.scene

@@ -558,6 +558,10 @@ pub trait GameModel {
     }
     fn size(&self) -> Pos;
     fn cell(&self, at: Pos) -> Cell;
+    /// A model that stores a complete view can lend each cell to the renderer.
+    fn render_cell(&self, at: Pos) -> std::borrow::Cow<'_, Cell> {
+        std::borrow::Cow::Owned(self.cell(at))
+    }
     fn player(&self) -> Pos;
     fn ground(&self) -> &[String];
     fn inventory(&self) -> &[String];

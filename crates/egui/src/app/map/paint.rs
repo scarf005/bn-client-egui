@@ -162,7 +162,7 @@ impl<M: GameModel> App<M> {
             None => canvas.cell_px - 2.0,
         });
         for p in squares {
-            let cell = self.model.cell(p);
+            let cell = self.model.render_cell(p);
             let square = canvas.rect(p);
             if !(tiles && self.display.paint(painter, square, &cell, season)) {
                 if let Some(bg) = cell.bg {

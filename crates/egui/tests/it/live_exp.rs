@@ -1,4 +1,4 @@
-//! Optional end-to-end checks with the external Rust server and the English orchard scenario.
+//! Optional end-to-end checks with the external Rust server and the orchard scenario.
 #[path = "../../examples/exp/model.rs"]
 mod model;
 use bn_client_egui::{App, GameModel, Pos};
@@ -116,6 +116,9 @@ fn orchard_windows_and_rollback() {
     let start = at(&h);
     let initial = h.state().model.inventory_ids();
     let initial_status = h.state().model.sidebar();
+    let flashlight = h.state().model.inventory()[0].clone();
+    let player_cell = |h: &H| h.state().model.cell(h.state().model.player());
+    let appearance = player_cell(&h);
     shot(&mut h, "00");
     key(&mut h, "i");
     window(&h, "Inventory");
@@ -136,13 +139,15 @@ fn orchard_windows_and_rollback() {
     window(&h, "Character");
     shot(&mut h, "05");
     key(&mut h, "@");
-    h.get_by_label("Drop Flashlight").click();
+    h.get_by_label(&format!("Drop {flashlight}")).click();
     settle(&mut h);
     assert_eq!(h.state().model.ground_ids(), ["flashlight"]);
+    assert!(player_cell(&h).layers.iter().any(|layer| layer.item));
     shot(&mut h, "06");
-    h.get_by_label("Pick up Flashlight").click();
+    h.get_by_label(&format!("Pick up {flashlight}")).click();
     settle(&mut h);
     assert_eq!(h.state().model.inventory_ids(), initial);
+    assert!(!player_cell(&h).layers.iter().any(|layer| layer.item));
     shot(&mut h, "07");
     key(&mut h, "i");
     key(&mut h, "S");
@@ -152,6 +157,7 @@ fn orchard_windows_and_rollback() {
     assert_eq!(at(&h), start);
     assert_eq!(h.state().model.sidebar(), initial_status);
     assert_eq!(h.state().model.inventory_ids(), initial);
+    assert_eq!(player_cell(&h), appearance);
     shot(&mut h, "09");
 }
 
@@ -208,7 +214,6 @@ fn crowded_view_and_full_inventory() {
         "crowd":{"npcs":3072,"monsters":768,"z":0},"handlers":[],"freezers":null,
         "district":{"rows":rows,"spawns":spawns,"inventory":inventory}});
     let dir = crate::common::scratch("exp-crowd");
-    std::fs::create_dir_all(&dir).unwrap();
     let scenario = dir.join("crowded.json");
     std::fs::write(&scenario, serde_json::to_vec(&setup).unwrap()).unwrap();
     let mut h = open_scenario(true, &scenario);
@@ -260,4 +265,42 @@ fn crowded_view_and_full_inventory() {
         [ui[49], ui[94], ui[98]],
         [taps[49], taps[94], taps[98]]
     );
+}
+
+#[test]
+#[ignore = "requires EXP_SERVER and EXP_SCENARIO"]
+fn a_saved_session_resumes_with_the_same_items_and_coordinates() {
+    let dir = crate::common::scratch("exp-save");
+    let state = dir.join("orchard.state");
+    let connect =
+        || ExpGameModel::connect(&path("EXP_SERVER"), &path("EXP_SCENARIO"), Some(&state)).unwrap();
+    let mut model = connect();
+    let before = model.player() + model.origin();
+    assert!(model.press("l"));
+    let settle = |model: &mut ExpGameModel| {
+        let start = Instant::now();
+        while model.busy() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            model.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    settle(&mut model);
+    model.drop_item("flashlight");
+    settle(&mut model);
+    let expected = model.sidebar();
+    assert_eq!(model.ground_ids(), ["flashlight"]);
+    drop(model);
+    let mut restored = connect();
+    assert_eq!(restored.sidebar(), expected);
+    assert_eq!(
+        restored.player() + restored.origin(),
+        before + Pos { x: 1, y: 0 }
+    );
+    assert_eq!(restored.ground_ids(), ["flashlight"]);
+    assert!(restored.press("R"));
+    settle(&mut restored);
+    assert_eq!(restored.player() + restored.origin(), before);
+    assert!(restored.ground().is_empty());
+    assert!(restored.inventory_ids().iter().any(|i| i == "flashlight"));
 }
