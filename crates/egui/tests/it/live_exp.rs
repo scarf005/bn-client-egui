@@ -23,7 +23,11 @@ fn open(tiles: bool) -> H {
 }
 
 fn open_scenario(tiles: bool, scenario: &std::path::Path) -> H {
-    let model = ExpGameModel::connect(&path("EXP_SERVER"), scenario, None).unwrap();
+    open_session(tiles, scenario, None)
+}
+
+fn open_session(tiles: bool, scenario: &std::path::Path, state: Option<&std::path::Path>) -> H {
+    let model = ExpGameModel::connect(&path("EXP_SERVER"), scenario, state).unwrap();
     let app = model::app(model);
     let root = tiles.then(|| path("EXP_ROOT"));
     let app = match &root {
@@ -419,4 +423,35 @@ fn center_palette_and_rollback() {
     assert_eq!(at(&h), start);
     assert_eq!(h.state().model.sidebar(), initial);
     assert_eq!(cell(&h), before);
+}
+
+#[test]
+#[ignore = "requires EXP_STAIRS, EXP_SERVER, EXP_SCENARIO, EXP_ROOT and a Vulkan adapter"]
+fn cellar_arrivals_replay_on_the_correct_floor() {
+    let copy = crate::common::scratch("exp-arrivals").join("stairs.state");
+    std::fs::copy(path("EXP_STAIRS"), &copy).unwrap();
+    let mut h = open_session(true, &path("EXP_SCENARIO"), Some(&copy));
+    let landing = |h: &H| {
+        h.state()
+            .model
+            .cell(h.state().model.player() + Pos { x: 4, y: 0 })
+    };
+    let start = landing(&h);
+    let status = h.state().model.sidebar();
+    key(&mut h, ">");
+    assert!(h.state().model.key_bound("<"));
+    let below = landing(&h);
+    key(&mut h, ".");
+    assert_ne!(landing(&h), below);
+    key(&mut h, "<");
+    assert_eq!(landing(&h), start);
+    key(&mut h, "........");
+    assert_ne!(landing(&h), start);
+    let arrival = landing(&h);
+    shot(&mut h, "stairs");
+    key(&mut h, "R");
+    assert_eq!(landing(&h), start);
+    assert_eq!(h.state().model.sidebar(), status);
+    key(&mut h, "...........");
+    assert_eq!(landing(&h), arrival);
 }

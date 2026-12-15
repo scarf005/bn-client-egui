@@ -55,6 +55,7 @@ write the English orchard sequence when using an English-language scenario.
 export EXP_SERVER=/path/to/bn-server
 export EXP_SCENARIO=/path/to/orchard.json
 export EXP_CENTER=/path/to/target/refugee/setup.json
+export EXP_STAIRS=/path/to/initial-cellar.state
 export EXP_ROOT=/path/to/Cataclysm-BN
 cargo test --release --locked -p bn-client-egui --test it --features fake live_exp:: \
   -- --ignored --nocapture --test-threads=1
@@ -72,3 +73,7 @@ The crowded check generates a 63 × 63 view of 3,072 NPCs, 768 monsters, a free 
 UI construction and key-to-applied-view latency separately. Neither includes physical display
 presentation. The dense view measures the input and rendering path with stationary actors.
 The movement and camp simulation benchmarks run in the server project.
+
+The cellar test copies an initialized server save to a private test directory.
+Use a fresh save prepared at time zero with both arrivals pending. For example,
+run `python3 tools/stairs_demo.py "$EXP_SERVER" "$EXP_STAIRS"` in the engine checkout.
