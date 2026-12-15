@@ -1,0 +1,263 @@
+//! Optional end-to-end checks with the external Rust server and the English orchard scenario.
+#[path = "../../examples/exp/model.rs"]
+mod model;
+use bn_client_egui::{App, GameModel, Pos};
+use eframe::egui;
+use egui_kittest::{Harness, kittest::Queryable};
+use model::ExpGameModel;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+type H = Harness<'static, App<ExpGameModel>>;
+
+fn path(name: &str) -> PathBuf {
+    std::env::var_os(name)
+        .unwrap_or_else(|| panic!("set {name}"))
+        .into()
+}
+
+fn open(tiles: bool) -> H {
+    open_scenario(tiles, &path("EXP_SCENARIO"))
+}
+
+fn open_scenario(tiles: bool, scenario: &std::path::Path) -> H {
+    let model = ExpGameModel::connect(&path("EXP_SERVER"), scenario, None).unwrap();
+    let app = App::new(model);
+    let root = tiles.then(|| path("EXP_ROOT"));
+    let app = match &root {
+        Some(root) => app.with_root(root.clone()),
+        None => app,
+    };
+    let mut setup = false;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1440., 960.))
+        .wgpu()
+        .build_ui_state(
+            move |ui, app: &mut App<ExpGameModel>| {
+                if !std::mem::replace(&mut setup, true) {
+                    model::configure(ui.ctx(), root.as_deref(), false);
+                }
+                app.show(ui);
+            },
+            app,
+        );
+    let start = Instant::now();
+    h.run_steps(4);
+    if tiles {
+        while !h.state().display().ready() || h.state().display().loading() {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "UDP did not load"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            h.run_steps(1);
+        }
+        h.run_steps(3);
+        let display = h.state().display();
+        eprintln!(
+            "UDP: {} sheets, {} sprites, ready after {:?}",
+            display.tileset().unwrap().0.sheets.len(),
+            display.drawn(),
+            start.elapsed()
+        );
+        assert!(display.drawn() > 100);
+    } else {
+        assert!(!h.state().display().tiles());
+    }
+    h
+}
+fn settle(h: &mut H) {
+    h.run_steps(3);
+    let start = Instant::now();
+    while h.state().model.busy() {
+        assert!(start.elapsed() < Duration::from_secs(10), "server stalled");
+        std::thread::sleep(Duration::from_millis(1));
+        h.run_steps(1);
+    }
+    h.run_steps(3);
+}
+fn key(h: &mut H, k: &str) {
+    h.event(egui::Event::Text(k.to_owned()));
+    settle(h);
+}
+fn at(h: &H) -> Pos {
+    h.state().model.player() + h.state().model.origin()
+}
+fn shot(h: &mut H, name: &str) {
+    if let (Some(dir), Ok(stage)) = (std::env::var_os("EXP_FRAMES"), name.parse::<usize>()) {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for step in 0..12 {
+            h.run_steps(1);
+            h.render()
+                .unwrap()
+                .save(dir.join(format!("{:04}.png", stage * 12 + step)))
+                .unwrap();
+        }
+    }
+    let image = h.render().unwrap();
+    if let Some(dir) = std::env::var_os("SHOT_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        image
+            .save(PathBuf::from(dir).join(format!("{name}.png")))
+            .unwrap();
+    }
+}
+fn window(h: &H, title: &str) {
+    h.get_by_role_and_label(egui::accesskit::Role::Window, title);
+}
+
+#[test]
+#[ignore = "requires EXP_SERVER, EXP_SCENARIO, EXP_ROOT and a Vulkan adapter"]
+fn orchard_windows_and_rollback() {
+    let mut h = open(true);
+    let start = at(&h);
+    let initial = h.state().model.inventory_ids();
+    let initial_status = h.state().model.sidebar();
+    shot(&mut h, "00");
+    key(&mut h, "i");
+    window(&h, "Inventory");
+    shot(&mut h, "01");
+    for n in 1..=2 {
+        h.key_press(egui::Key::ArrowRight);
+        settle(&mut h);
+        assert_eq!(at(&h), start + Pos { x: n, y: 0 });
+        window(&h, "Inventory");
+        shot(&mut h, &format!("0{}", n + 1));
+    }
+    key(&mut h, "@");
+    window(&h, "Character");
+    shot(&mut h, "04");
+    key(&mut h, "h");
+    assert_eq!(at(&h), start + Pos { x: 1, y: 0 });
+    window(&h, "Inventory");
+    window(&h, "Character");
+    shot(&mut h, "05");
+    key(&mut h, "@");
+    h.get_by_label("Drop Flashlight").click();
+    settle(&mut h);
+    assert_eq!(h.state().model.ground_ids(), ["flashlight"]);
+    shot(&mut h, "06");
+    h.get_by_label("Pick up Flashlight").click();
+    settle(&mut h);
+    assert_eq!(h.state().model.inventory_ids(), initial);
+    shot(&mut h, "07");
+    key(&mut h, "i");
+    key(&mut h, "S");
+    assert!(h.state().model.sidebar()[0][0].text.starts_with("Day 2"));
+    shot(&mut h, "08");
+    key(&mut h, "R");
+    assert_eq!(at(&h), start);
+    assert_eq!(h.state().model.sidebar(), initial_status);
+    assert_eq!(h.state().model.inventory_ids(), initial);
+    shot(&mut h, "09");
+}
+
+#[test]
+#[ignore = "requires EXP_SERVER, EXP_SCENARIO and a Vulkan adapter"]
+fn ascii_burst_preserves_step_order_without_a_tileset() {
+    let mut h = open(false);
+    let start = at(&h);
+    key(&mut h, "i");
+    for n in 0..16 {
+        key(&mut h, "llhhllhhllhhllhh");
+        assert_eq!(at(&h), start);
+        window(&h, "Inventory");
+        assert!(h.state().model.sidebar()[0][0].text.contains(&format!(
+            "{:02}:{:02}",
+            16 * (n + 1) / 60,
+            16 * (n + 1) % 60
+        )));
+    }
+    key(&mut h, "i");
+    shot(&mut h, "ascii");
+    h.set_size(egui::vec2(960.0, 640.0));
+    key(&mut h, "i");
+    window(&h, "Inventory");
+    shot(&mut h, "narrow");
+}
+
+#[test]
+#[ignore = "requires EXP_SERVER, EXP_ROOT and a Vulkan adapter"]
+fn crowded_view_and_full_inventory() {
+    use serde_json::json;
+    // A packed 63x63 view with one free lane. No simulation shortcuts in the client.
+    let rows = (0..65)
+        .map(|y| {
+            if y == 0 || y == 64 {
+                "#".repeat(65)
+            } else {
+                format!("#{}#", ".".repeat(63))
+            }
+        })
+        .collect::<Vec<_>>();
+    let spawns = (1..64)
+        .filter(|y| *y != 32)
+        .flat_map(|y| (1..64).map(move |x| [x, y, 0]))
+        .take(3840)
+        .collect::<Vec<_>>();
+    let inventory = (0..256)
+        .map(|n| {
+            json!({"id":format!("id-{n}"),
+        "name":format!("Stack {n}"),"mass_g":1})
+        })
+        .collect::<Vec<_>>();
+    let setup = json!({"session":"crowded","position":[32,32,0],
+        "crowd":{"npcs":3072,"monsters":768,"z":0},"handlers":[],"freezers":null,
+        "district":{"rows":rows,"spawns":spawns,"inventory":inventory}});
+    let dir = crate::common::scratch("exp-crowd");
+    std::fs::create_dir_all(&dir).unwrap();
+    let scenario = dir.join("crowded.json");
+    std::fs::write(&scenario, serde_json::to_vec(&setup).unwrap()).unwrap();
+    let mut h = open_scenario(true, &scenario);
+    assert_eq!(h.state().model.inventory().len(), 256);
+    assert_eq!(h.state().model.size(), Pos { x: 63, y: 63 });
+    let initial = at(&h);
+    key(&mut h, "i");
+    key(&mut h, "@");
+    window(&h, "Inventory");
+    window(&h, "Character");
+    shot(&mut h, "dense");
+    let mut ui = Vec::new();
+    for _ in 0..100 {
+        let t = Instant::now();
+        h.run_steps(1);
+        ui.push(t.elapsed().as_micros());
+    }
+    ui.sort_unstable();
+    let mut taps = Vec::new();
+    for n in 0..100 {
+        let right = n % 2 == 0;
+        let t = Instant::now();
+        h.key_press(if right {
+            egui::Key::ArrowRight
+        } else {
+            egui::Key::ArrowLeft
+        });
+        h.run_steps(1);
+        while h.state().model.busy() {
+            assert!(t.elapsed() < Duration::from_secs(10));
+            h.run_steps(1);
+        }
+        taps.push(t.elapsed().as_micros());
+        assert_eq!(
+            at(&h),
+            initial
+                + Pos {
+                    x: i32::from(right),
+                    y: 0
+                }
+        );
+    }
+    taps.sort_unstable();
+    window(&h, "Inventory");
+    window(&h, "Character");
+    eprintln!(
+        "3840 actors, 256 items, {} drawn sprites. UI p50/p95/p99 {:?} us. Key to applied view {:?} us.",
+        h.state().display().drawn(),
+        [ui[49], ui[94], ui[98]],
+        [taps[49], taps[94], taps[98]]
+    );
+}
