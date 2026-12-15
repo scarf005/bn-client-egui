@@ -1,7 +1,7 @@
 //! The map picker of the main menu. A trusted generator lists the maps that work with a seed and makes
 //! the setup of the chosen one. One worker runs at a time, and Back ends it until the server creates a save.
 use super::{COL, LINE, MONO, Notice, explain, notice, page, palette, spinner, take_keys};
-use crate::model::{Connection, ExpGameModel};
+use crate::model::{Connection, ExpGameModel, ServerCommand};
 use bn_client_egui::kit::tokens;
 use eframe::egui::{
     self, Align2, Button, Key, Label, Rect, Sense, TextEdit, Ui, pos2, scroll_area::ScrollArea,
@@ -39,7 +39,7 @@ pub struct Words {
 pub struct Tools {
     pub mapgen: PathBuf,
     pub root: PathBuf,
-    pub server: PathBuf,
+    pub server: ServerCommand,
 }
 
 /// The maps that work with one seed.
@@ -164,7 +164,7 @@ impl Worker {
 }
 
 struct Launch<'a> {
-    server: &'a Path,
+    server: &'a ServerCommand,
     state: &'a Path,
     /// Says that the save path is taken.
     occupied: &'a str,
@@ -187,7 +187,7 @@ fn launch(start: Launch) -> Result<ExpGameModel, String> {
         },
     })
     .map_err(|e| {
-        let error = explain(&e, &[start.server]);
+        let error = explain(&e, &[&start.server.program]);
         match start.state.symlink_metadata() {
             Ok(_) => format!("{} {}: {error}", start.occupied, start.state.display()),
             Err(_) => error,
@@ -587,8 +587,8 @@ impl Picker {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::super::tests::{H, Scratch, descriptor, open, press};
-    use super::super::{Descriptor, Menu, Setup};
+    use super::super::tests::{H, Scratch, descriptor, open, press, settle as settle_entry};
+    use super::super::{Descriptor, GameFiles, Menu, Setup};
     use super::*;
     use eframe::egui::{Event, Id};
     use egui_kittest::kittest::Queryable;
@@ -620,8 +620,11 @@ fi
 "#;
 
     /// Rejects every setup. While `claim` exists it creates the save instead, then has no view to show.
+    /// It logs the number of its arguments and each of them in `args`.
     const SERVER: &str = r#"#!/bin/sh
 dir=${0%/*}
+echo $# >> "$dir/args"
+for arg; do printf '%s\n' "$arg" >> "$dir/args"; done
 [ "$1" = --new-state ] && [ ! -e "$2" ] || exit 1
 while read -r line; do
     case $line in
@@ -671,24 +674,35 @@ done
             text.lines().map(str::to_owned).collect()
         }
 
+        fn server(&self) -> ServerCommand {
+            ServerCommand {
+                program: self.path("server"),
+                mods: Vec::new(),
+            }
+        }
+
         fn descriptor(&self) -> Descriptor {
             let mut menu: Value = serde_json::from_slice(&descriptor(&["one", "two"])).unwrap();
             menu["maps"] = json!({"label":"Choose a map","detail":"Map detail",
                 "state":self.path("new.state"),"search":"Filter","seed":"Seed","refresh":"Load",
                 "loading":"Loading","empty":"None found","invalid":"Bad seed","play":"Play",
                 "back":"Back","help":"Map help","occupied":"Path in use."});
+            // No file can add mods.
+            menu["mods"] = json!(["/json"]);
+            menu["maps"]["mods"] = json!(["/json"]);
+            menu["entries"][0]["mods"] = json!(["/json"]);
             Descriptor::parse(menu.to_string().as_bytes()).unwrap()
         }
 
         fn menu(&self) -> Menu {
             Menu::new(Setup {
                 descriptor: self.descriptor(),
-                server: self.path("server"),
+                server: self.server(),
                 bn_root: None,
                 tools: Some(Tools {
                     mapgen: self.path("mapgen"),
                     root: "/bn root".into(),
-                    server: self.path("server"),
+                    server: self.server(),
                 }),
             })
         }
@@ -763,6 +777,56 @@ done
             files.lines("calls").is_empty(),
             "nothing runs before a choice"
         );
+    }
+
+    /// Only the command line adds mods, and only the servers get them.
+    #[test]
+    fn mods_reach_every_server_start_in_order() {
+        for mods in [&[][..], &["/mods/z", "mods with spaces/a", "/mods/b"]] {
+            let files = Files::new();
+            files.write("setup", r#"{"mods":["/json"]}"#);
+            let mut server = files.server();
+            server.mods = mods.iter().map(PathBuf::from).collect();
+            let [old, new] = ["old.state", "new.state"].map(|name| files.path(name));
+            let mut menu = files.menu();
+            menu.setup.server = server.clone();
+            menu.setup.descriptor.entries[1].state = Some(old.clone());
+            menu.maps.as_mut().unwrap().tools.server = server.clone();
+            for state in [None, Some(old.as_path())] {
+                let direct = ExpGameModel::load(GameFiles {
+                    server: &server,
+                    scenario: Path::new("/nonexistent/scenario.json"),
+                    state,
+                });
+                assert!(direct.is_err());
+            }
+            let mut h = open(menu, [480., 320.]);
+            for _ in 0..2 {
+                press(&mut h, Key::Enter);
+                settle_entry(&mut h);
+                press(&mut h, Key::ArrowDown);
+            }
+            enter(&mut h);
+            settle(&mut h);
+            press(&mut h, Key::Enter);
+            settle(&mut h);
+
+            let resume = ["--state", old.to_str().unwrap()];
+            let create = ["--new-state", new.to_str().unwrap()];
+            let mut wanted = Vec::new();
+            for save in [&[][..], &resume, &[], &resume, &create] {
+                let args = save
+                    .iter()
+                    .chain(mods.iter().flat_map(|path| [&"--mod", path]));
+                let args: Vec<_> = args.map(|arg| arg.to_string()).collect();
+                wanted.push(args.len().to_string());
+                wanted.extend(args);
+            }
+            assert_eq!(files.lines("args"), wanted);
+            let calls = ["--list", "--id seed_42"];
+            let calls = calls.map(|call| format!("--root /bn root {call} --seed 42"));
+            assert_eq!(files.lines("calls"), calls);
+        }
     }
 
     #[test]
@@ -910,7 +974,7 @@ done
             ..Default::default()
         });
         let start = Launch {
-            server: &files.path("server"),
+            server: &files.server(),
             state: &files.path("new.state"),
             occupied: "",
             setup: json!({}),
@@ -1036,7 +1100,7 @@ done
         let state = files.path("new.state");
         let start = || {
             let mut menu = files.menu();
-            menu.maps.as_mut().unwrap().tools.server = path("EXP_SERVER");
+            menu.maps.as_mut().unwrap().tools.server.program = path("EXP_SERVER");
             let mut h = open(menu, [1440., 960.]);
             enter(&mut h);
             settle(&mut h);
@@ -1066,7 +1130,10 @@ done
         assert!(fs::read(&state).unwrap() == before, "the save changed");
 
         let late = ExpGameModel::open(Connection {
-            server: &path("EXP_SERVER"),
+            server: &ServerCommand {
+                program: path("EXP_SERVER"),
+                mods: Vec::new(),
+            },
             state: Some(("--new-state", &files.path("late.state"))),
             setup: || {
                 files.write("late.state", "winner");

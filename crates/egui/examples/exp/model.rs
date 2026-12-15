@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::{self, BufRead, BufReader, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
     sync::{Arc, mpsc},
 };
@@ -573,29 +573,61 @@ pub struct ExpGameModel {
     pending: std::collections::VecDeque<String>,
 }
 
+/// How to start the server. Only the command line supplies it, never a file.
+#[derive(Clone)]
+pub struct ServerCommand {
+    pub program: PathBuf,
+    /// Mod directories in load order.
+    pub mods: Vec<PathBuf>,
+}
+
+/// A game of a scenario file, or its save if that exists.
+pub struct GameFiles<'a> {
+    pub server: &'a ServerCommand,
+    pub scenario: &'a Path,
+    pub state: Option<&'a Path>,
+}
+
 /// A server to start. `setup` runs only if the server has no session yet.
 pub struct Connection<'a, F> {
-    pub server: &'a Path,
+    pub server: &'a ServerCommand,
     /// The save after its option: `--state` resumes it, `--new-state` refuses one that exists.
     pub state: Option<(&'a str, &'a Path)>,
     pub setup: F,
 }
 
 impl ExpGameModel {
+    /// `load` without mods, for the live tests that include this file.
+    #[allow(dead_code)]
     pub fn connect(server: &Path, scenario: &Path, state: Option<&Path>) -> io::Result<Self> {
-        Self::open(Connection {
+        let server = &ServerCommand {
+            program: server.to_path_buf(),
+            mods: Vec::new(),
+        };
+        Self::load(GameFiles {
             server,
-            state: state.map(|path| ("--state", path)),
-            setup: || Ok(serde_json::from_slice(&std::fs::read(scenario)?)?),
+            scenario,
+            state,
+        })
+    }
+
+    pub fn load(files: GameFiles) -> io::Result<Self> {
+        Self::open(Connection {
+            server: files.server,
+            state: files.state.map(|path| ("--state", path)),
+            setup: || Ok(serde_json::from_slice(&std::fs::read(files.scenario)?)?),
         })
     }
 
     pub fn open<F: FnOnce() -> io::Result<Value>>(
         connection: Connection<'_, F>,
     ) -> io::Result<Self> {
-        let mut cmd = Command::new(connection.server);
+        let mut cmd = Command::new(&connection.server.program);
         if let Some((option, path)) = connection.state {
             cmd.arg(option).arg(path);
+        }
+        for path in &connection.server.mods {
+            cmd.arg("--mod").arg(path);
         }
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let reader = BufReader::new(child.stdout.take().unwrap());

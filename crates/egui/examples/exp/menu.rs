@@ -2,7 +2,7 @@
 //! worker thread and the game then takes over the same window.
 #[path = "maps.rs"]
 mod maps;
-use crate::model::ExpGameModel;
+use crate::model::{ExpGameModel, GameFiles, ServerCommand};
 use bn_client_egui::{App, colors::ColorMap, kit::tokens};
 use eframe::egui::{
     self, Align2, Color32 as Color, Event, FontId, Key, Rect, Sense, Ui, ViewportCommand, vec2,
@@ -67,7 +67,7 @@ impl Descriptor {
 
 pub struct Setup {
     pub descriptor: Descriptor,
-    pub server: PathBuf,
+    pub server: ServerCommand,
     pub bn_root: Option<PathBuf>,
     /// For the `maps` of the descriptor. The picker needs both.
     pub tools: Option<Tools>,
@@ -104,9 +104,13 @@ fn explain(error: &io::Error, paths: &[&Path]) -> String {
 
 /// Blocks until the server shows its first view. A failed server has exited by the time this returns,
 /// so a retry never shares a save with it.
-fn connect(server: &Path, entry: &Entry) -> Result<ExpGameModel, String> {
-    ExpGameModel::connect(server, &entry.scenario, entry.state.as_deref())
-        .map_err(|e| explain(&e, &[server, &entry.scenario]))
+fn connect(server: &ServerCommand, entry: &Entry) -> Result<ExpGameModel, String> {
+    ExpGameModel::load(GameFiles {
+        server,
+        scenario: &entry.scenario,
+        state: entry.state.as_deref(),
+    })
+    .map_err(|e| explain(&e, &[&server.program, &entry.scenario]))
 }
 
 /// Takes the presses of these keys before any widget sees them. A held key repeats only as an arrow.
@@ -510,7 +514,10 @@ mod tests {
     fn menu(server: &str) -> Menu {
         Menu::new(Setup {
             descriptor: Descriptor::parse(&descriptor(&["one", "two", "three"])).unwrap(),
-            server: server.into(),
+            server: ServerCommand {
+                program: server.into(),
+                mods: Vec::new(),
+            },
             bn_root: None,
             tools: None,
         })
@@ -545,7 +552,7 @@ mod tests {
 
     /// Blocks until the worker reports, then hands its result back for the menu to take in the next
     /// frame. Nothing to wait for if an earlier frame already took it.
-    fn settle(h: &mut H) {
+    pub(super) fn settle(h: &mut H) {
         if let Some(Starting { index, result }) = h.state_mut().starting.take() {
             let report = result.recv_timeout(Duration::from_secs(60)).unwrap();
             let (tx, result) = mpsc::channel();
@@ -637,7 +644,7 @@ mod tests {
         assert!(h.state().game.is_none());
 
         // `cat` is a real child that breaks the protocol: it echoes the Hello.
-        h.state_mut().setup.server = "cat".into();
+        h.state_mut().setup.server.program = "cat".into();
         press(&mut h, Key::Enter);
         settle(&mut h);
         h.get_by_label_contains(r#"Label two: {"op":"Hello"}"#);
@@ -698,7 +705,7 @@ mod tests {
         for resumed in [false, true] {
             let before = resumed.then(|| std::fs::read(&state).unwrap());
             let mut menu = menu("");
-            menu.setup.server = path("EXP_SERVER");
+            menu.setup.server.program = path("EXP_SERVER");
             let entry = &mut menu.setup.descriptor.entries[0];
             entry.state = Some(state.clone());
             if !resumed {

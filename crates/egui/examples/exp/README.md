@@ -19,6 +19,13 @@ cargo run --release --locked -p bn-client-egui --example exp -- \
   --bn-root /path/to/Cataclysm-BN --state ./orchard.state
 ```
 
+Add `--mod` for each BN Lua mod directory. Every server that the client starts, also from the
+menu and its map picker, loads them in this order. Without the option no mods load.
+
+```sh
+  --mod /path/to/first_mod --mod "/path/to/second mod"
+```
+
 The orchard bindings use arrows or h/j/k/l for walking, i and @ to toggle the inventory and
 character sheet, . to wait, S to sleep for up to a day, and R to branch from the beginning.
 Both windows can remain open during movement. Click an inventory or ground row to transfer

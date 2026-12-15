@@ -24,6 +24,18 @@ struct Options {
     /// The BN checkout that --mapgen reads.
     #[arg(long, requires = "mapgen")]
     map_root: Option<PathBuf>,
+    /// A mod directory for the server. Repeat it to load several in this order.
+    #[arg(long = "mod", value_name = "PATH")]
+    mods: Vec<PathBuf>,
+}
+
+impl Options {
+    fn server(&self) -> model::ServerCommand {
+        model::ServerCommand {
+            program: self.server.clone(),
+            mods: self.mods.clone(),
+        }
+    }
 }
 
 enum Start {
@@ -45,21 +57,22 @@ fn game(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Options::parse();
+    let server = args.server();
     let tools = args
         .mapgen
         .zip(args.map_root)
         .map(|(mapgen, root)| menu::Tools {
             mapgen,
             root,
-            server: args.server.clone(),
+            server: server.clone(),
         });
     let start = match &args.menu {
         Some(path) => Start::Menu(menu::Descriptor::load(path)?),
-        None => Start::Game(Box::new(model::ExpGameModel::connect(
-            &args.server,
-            &args.scenario,
-            args.state.as_deref(),
-        )?)),
+        None => Start::Game(Box::new(model::ExpGameModel::load(model::GameFiles {
+            server: &server,
+            scenario: &args.scenario,
+            state: args.state.as_deref(),
+        })?)),
     };
     eframe::run_native(
         "Cataclysm-exp",
@@ -73,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Start::Game(model) => Box::new(game(*model, args.bn_root.as_deref())),
                 Start::Menu(descriptor) => Box::new(menu::Menu::new(menu::Setup {
                     descriptor,
-                    server: args.server,
+                    server,
                     bn_root: args.bn_root,
                     tools,
                 })),
@@ -81,4 +94,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(extra: &[&str]) -> Result<Options, clap::Error> {
+        let required = ["exp", "--server", "/server", "--scenario", "/scenario.json"];
+        Options::try_parse_from(required.iter().chain(extra))
+    }
+
+    #[test]
+    fn mods_keep_their_order_and_leave_the_other_options_alone() {
+        assert!(parse(&[]).unwrap().server().mods.is_empty());
+        let args = parse(&[
+            "--mod",
+            "/mods/z",
+            "--state",
+            "/a.state",
+            "--mod",
+            "mods with spaces/a,b",
+            "--mod=/mods/z",
+        ])
+        .unwrap();
+        let server = args.server();
+        let mods = ["/mods/z", "mods with spaces/a,b", "/mods/z"];
+        assert_eq!(server.mods, mods.map(PathBuf::from));
+        assert_eq!(server.program, Path::new("/server"));
+        assert_eq!(args.state.as_deref(), Some(Path::new("/a.state")));
+        assert!(parse(&["--mod"]).is_err());
+        assert!(parse(&["--mod", "/a", "/b"]).is_err(), "one path each");
+    }
 }
