@@ -81,6 +81,18 @@ struct Vision {
     /// One row per viewport row: `1` for a square in sight, `0` for one that is not.
     visible: Vec<String>,
     below: Vec<Projection>,
+    /// What the player remembers of hidden squares, in viewport order.
+    #[serde(default)]
+    remembered: Vec<Run>,
+}
+
+/// Remembered squares next to each other in one viewport row.
+#[derive(Deserialize)]
+struct Run {
+    /// The first square, counted row by row from the viewport's corner.
+    start: u16,
+    /// One key into the viewport's palette per square.
+    tiles: String,
 }
 
 /// A square of a lower level, seen through the opening above it.
@@ -214,6 +226,8 @@ struct Scene {
     actor_at: Vec<Option<usize>>,
     dynamic: Vec<bool>,
     terrain: Vec<char>,
+    /// By square, the palette key of what the player remembers there.
+    memory: BTreeMap<usize, char>,
     inventory: Items,
     ground: Items,
     sheet: Screen,
@@ -268,13 +282,16 @@ fn push(cell: &mut Cell, layer: Layer, desc: &str) {
     cell.layers.push(layer);
 }
 
+/// The game's `c_brown`, which its ASCII map paints every remembered square in.
+const REMEMBERED: Rgb = Rgb(97, 56, 28);
+
 impl Scene {
     fn index(&self, p: Pos) -> Option<usize> {
         ((0..self.size.x).contains(&p.x) && (0..self.size.y).contains(&p.y))
             .then(|| (p.y * self.size.x + p.x) as usize)
     }
 
-    fn from_frame(frame: Frame, previous: Option<&Scene>) -> io::Result<Self> {
+    fn from_frame(mut frame: Frame, previous: Option<&Scene>) -> io::Result<Self> {
         let v = &frame.viewport;
         let labels = &frame.labels;
         for key in [
@@ -306,14 +323,15 @@ impl Scene {
         if !(1..=63).contains(&size.x) || !(1..=63).contains(&size.y) {
             return Err(io::Error::other("invalid viewport"));
         }
-        let index = |at: [i32; 3]| {
+        let origin = v.origin;
+        let index = move |at: [i32; 3]| {
             let offset = |axis: usize, len| {
                 at[axis]
-                    .checked_sub(v.origin[axis])
+                    .checked_sub(origin[axis])
                     .filter(|d| (0..len).contains(d))
             };
             match (offset(0, size.x), offset(1, size.y)) {
-                (Some(x), Some(y)) if at[2] == v.origin[2] => Ok((y * size.x + x) as usize),
+                (Some(x), Some(y)) if at[2] == origin[2] => Ok((y * size.x + x) as usize),
                 _ => Err(io::Error::other("invalid viewport position")),
             }
         };
@@ -344,8 +362,9 @@ impl Scene {
         {
             dynamic[index(at)?] = true;
         }
-        // Hidden and projected squares are dynamic too, so neither outlives its frame.
+        // Hidden and projected squares are dynamic too, so neither outlives its frame as a live one.
         let mut visible = vec![true; count];
+        let mut memory = BTreeMap::new();
         let mut projected: BTreeMap<usize, (&Projection, u8)> = BTreeMap::new();
         if let Some(vision) = &frame.vision {
             let mask = &vision.visible;
@@ -359,6 +378,26 @@ impl Scene {
             for (i, bit) in mask.iter().flat_map(|row| row.bytes()).enumerate() {
                 visible[i] = bit == b'1';
                 dynamic[i] |= !visible[i];
+            }
+            let width = size.x as usize;
+            let mut free = 0;
+            for run in &vision.remembered {
+                let start = usize::from(run.start);
+                let end = start + run.tiles.chars().count();
+                if start < free || end == start || end > count || start / width != (end - 1) / width
+                {
+                    return Err(io::Error::other("invalid remembered run"));
+                }
+                free = end;
+                for (i, key) in (start..end).zip(run.tiles.chars()) {
+                    if visible[i] {
+                        return Err(io::Error::other("remembered square in sight"));
+                    }
+                    if !v.palette.contains_key(&key) {
+                        return Err(io::Error::other("unknown glyph"));
+                    }
+                    memory.insert(i, key);
+                }
             }
             for below in &vision.below {
                 let [x, y, z] = below.position;
@@ -384,10 +423,18 @@ impl Scene {
                 dynamic[i] = true;
             }
         }
+        // The sidebar lists the frame's own items, so one on a hidden square leaves the frame.
+        if let Some(inventory) = &mut frame.viewport.inventory {
+            inventory.items.retain(|gear| {
+                gear.ground
+                    .is_none_or(|at| index(at).is_ok_and(|i| visible[i]))
+            });
+        }
+        let v = &frame.viewport;
         let fallbacks = |key: &char| frame.tile_fallbacks.get(key).cloned().unwrap_or_default();
         let symbol = |key: &char| frame.tile_symbols.get(key).copied();
-        // Every hidden square shares this cell and nothing is pushed onto it. Its glyph is a space,
-        // since the ASCII map paints the default NUL as text.
+        // Every hidden square without a memory shares this cell and nothing is pushed onto it. Its glyph
+        // is a space, since the ASCII map paints the default NUL as text.
         let blank = Arc::new(Cell {
             glyph: ' ',
             ..Default::default()
@@ -400,7 +447,8 @@ impl Scene {
             }
             for (x, ch) in row.chars().enumerate() {
                 let here = cells.len();
-                if !visible[here] {
+                let recalled = memory.get(&here).copied();
+                if !visible[here] && recalled.is_none() {
                     cells.push(blank.clone());
                     continue;
                 }
@@ -409,21 +457,30 @@ impl Scene {
                         x: x as i32,
                         y: y as i32,
                     };
-                if !dynamic[here]
-                    && let Some(old) = previous
+                // Nothing live is drawn on a remembered square, so its key alone decides.
+                if let Some(old) = previous
                     && let Some(i) = old.index(abs - xy(old.frame.viewport.origin))
-                    && !old.dynamic[i]
-                    && old.terrain[i] == ch
-                    && old.actor_at[i].map(|k| &old.frame.viewport.actors[k])
-                        == actor_at[here].map(|k| &v.actors[k])
+                    && match recalled {
+                        Some(key) => old.memory.get(&i) == Some(&key),
+                        None => {
+                            !dynamic[here]
+                                && !old.dynamic[i]
+                                && old.terrain[i] == ch
+                                && old.actor_at[i].map(|k| &old.frame.viewport.actors[k])
+                                    == actor_at[here].map(|k| &v.actors[k])
+                        }
+                    }
                 {
                     cells.push(old.cells[i].clone());
                     reused[here] = true;
                     continue;
                 }
-                let (ch, depth) = projected
-                    .get(&here)
-                    .map_or((ch, 0), |(p, depth)| (p.glyph, *depth));
+                // A memory replaces both the live terrain and what an opening there would show.
+                let (ch, depth) = match (recalled, projected.get(&here)) {
+                    (Some(key), _) => (key, 0),
+                    (None, Some((p, depth))) => (p.glyph, *depth),
+                    (None, None) => (ch, 0),
+                };
                 let id = v
                     .palette
                     .get(&ch)
@@ -437,6 +494,7 @@ impl Scene {
                 };
                 let mut cell = Cell {
                     depth,
+                    remembered: recalled.is_some(),
                     ..Default::default()
                 };
                 let mut terrain = layer(id, symbol(&ch).unwrap_or(ch), color);
@@ -456,6 +514,9 @@ impl Scene {
                 terrain.seed =
                     (v.origin[0] as u32 + x as u32) ^ ((v.origin[1] as u32 + y as u32) << 16);
                 push(&mut cell, terrain, id);
+                if cell.remembered {
+                    cell.color = REMEMBERED;
+                }
                 cells.push(Arc::new(cell));
             }
         }
@@ -467,10 +528,8 @@ impl Scene {
             let mut sprite = layer(&item.id, '*', Rgb(211, 156, 55));
             sprite.item = true;
             if let Some(at) = gear.ground {
-                let i = index(at)?;
-                if visible[i] {
-                    push(Arc::make_mut(&mut cells[i]), sprite.clone(), &item.name);
-                }
+                let cell = Arc::make_mut(&mut cells[index(at)?]);
+                push(cell, sprite.clone(), &item.name);
                 if !gear.can_take {
                     continue;
                 }
@@ -551,6 +610,7 @@ impl Scene {
             actor_at,
             dynamic,
             terrain,
+            memory,
             inventory,
             ground,
             sheet,
@@ -1151,6 +1211,245 @@ mod tests {
             json!([lower(), lower()]),
         ] {
             assert!(error(seen("111", below.clone())).is_some(), "{below}");
+        }
+    }
+
+    fn run(start: u16, tiles: &str) -> Value {
+        json!({"start":start,"tiles":tiles})
+    }
+
+    /// A frame of two rows of five squares, with a shelf `é` on soil among the lookups.
+    fn wide(rows: [&str; 2]) -> Value {
+        json!({
+            "position":[0, 0, 0],
+            "viewport":{"origin":[0, 0, 0],"rows":rows,"actors":[],"inventory":null,
+                "palette":{"A":"t_grate","B":"t_soil","C":"t_floor","é":"f_shelf","M":"t_moss",
+                    "_":"t_pavement"}},
+            "terrain_below":{"A":"B","é":"B"},
+            "tile_fallbacks":{"é":["f_rack"],"B":["t_dirt"]},
+            "tile_symbols":{"é":"{","B":"."}
+        })
+    }
+
+    /// The squares 2, 3, 4, 5 and 8 of `wide` are hidden.
+    fn recalled(remembered: Value) -> Value {
+        let mut extra = wide(["AB???", "?AB?C"]);
+        extra["vision"] = json!({"visible":["11000", "01101"],"below":[],"remembered":remembered});
+        extra
+    }
+
+    #[test]
+    fn remembered_squares_draw_their_memory_and_nothing_live() {
+        let mut extra = recalled(json!([run(2, "éM"), run(8, "_")]));
+        // The player, a dog, an item and an opening all lie on remembered squares.
+        extra["position"] = json!([2, 0, 0]);
+        extra["viewport"]["actors"] = json!([{"id":1,"role":"Dog","position":[2, 0, 0]}]);
+        extra["viewport"]["inventory"] = json!({"items":[{"ground":[3, 0, 0],"can_take":false,
+            "item":{"id":"rock","name":"rock","worn":false,"mass_g":1}}]});
+        extra["vision"]["below"] = json!([{"position":[3, 1, -2],"glyph":"A",
+            "description":"a grate far below","actor":{"id":4,"role":"Npc","position":[3, 1, -2]}}]);
+        let recalled = scene(extra, None);
+
+        let shelf = &recalled.cells[2];
+        assert_eq!((shelf.glyph, shelf.desc.as_str()), ('{', "f_shelf"));
+        let ids: Vec<_> = shelf.layers.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids, ["t_soil", "f_shelf"]);
+        assert_eq!(shelf.layers[0].fallbacks, ["t_dirt"]);
+        assert_eq!(shelf.layers[1].fallbacks, ["f_rack"]);
+
+        // Apart from the mark and the ASCII colour, a memory has the layers of the terrain in plain sight.
+        let plain = scene(wide(["ABéMC", "CAB_C"]), None);
+        for i in [2, 3, 8] {
+            let expected = Cell {
+                remembered: true,
+                color: Rgb(97, 56, 28),
+                ..(*plain.cells[i]).clone()
+            };
+            assert_eq!(*recalled.cells[i], expected, "cell {i}");
+        }
+        for i in [1, 6, 7, 9] {
+            assert_eq!(recalled.cells[i], plain.cells[i], "cell {i}");
+        }
+        let blank = Cell {
+            glyph: ' ',
+            ..Cell::default()
+        };
+        for i in [4, 5] {
+            assert_eq!(*recalled.cells[i], blank, "cell {i}");
+        }
+    }
+
+    #[test]
+    fn a_memory_lasts_only_as_long_as_its_frame() {
+        let hidden = |row: &str, remembered: Value| {
+            let mut extra = seen("101", json!([]));
+            extra["viewport"] = json!({"origin":[0, 0, 0],"rows":[row],"actors":[],
+                "inventory":null,"palette":{"A":"t_grate","B":"t_soil","C":"t_floor"}});
+            extra["vision"]["remembered"] = remembered;
+            extra
+        };
+        // Each frame follows the one before it. What the second square shows, and whether from memory:
+        let frames = [
+            (hidden("ABC", json!([run(1, "B")])), "t_soil", true),
+            (hidden("ABC", json!([run(1, "A")])), "t_grate", true),
+            (hidden("ACC", json!([run(1, "A")])), "t_grate", true),
+            (hidden("ACC", json!([])), "", false),
+            (hidden("ABC", json!([run(1, "B")])), "t_soil", true),
+            (seen("111", json!([])), "t_soil", false),
+            (hidden("ABC", json!([run(1, "A")])), "t_grate", true),
+            (seen("111", json!([lower()])), "npc_male", false),
+            (hidden("ABC", json!([run(1, "A")])), "t_grate", true),
+            (mapped(), "t_soil", false),
+        ];
+        let mut old = scene(mapped(), None);
+        for (n, (extra, id, remembered)) in frames.into_iter().enumerate() {
+            let next = scene(extra.clone(), Some(&old));
+            assert!(Arc::ptr_eq(&old.cells[0], &next.cells[0]), "frame {n}");
+            assert_eq!(next.cells, scene(extra, None).cells, "frame {n}");
+            let cell = &next.cells[1];
+            assert_eq!((cell.id.as_str(), cell.remembered), (id, remembered), "{n}");
+            // Only the third frame repeats a memory, over other live terrain.
+            assert_eq!(Arc::ptr_eq(&old.cells[1], cell), n == 2, "frame {n}");
+            old = next;
+        }
+    }
+
+    #[test]
+    fn a_memory_is_shared_until_its_lookups_change() {
+        let base = || recalled(json!([run(2, "éM"), run(8, "_")]));
+        let old = scene(base(), None);
+        // Other live terrain, an actor, an item and an opening come to lie behind the memories.
+        let mut behind = base();
+        behind["viewport"]["rows"] = json!(["ABCCC", "CABAC"]);
+        behind["viewport"]["actors"] = json!([{"id":1,"role":"Dog","position":[2, 0, 0]}]);
+        behind["viewport"]["inventory"] = json!({"items":[{"ground":[3, 0, 0],"can_take":true,
+            "item":{"id":"rock","name":"rock","worn":false,"mass_g":1}}]});
+        behind["vision"]["below"] = json!([{"position":[3, 1, -2],"glyph":"A",
+            "description":"a grate far below","actor":null}]);
+        let next = scene(behind, Some(&old));
+        for i in [2, 3, 8] {
+            assert!(Arc::ptr_eq(&old.cells[i], &next.cells[i]), "cell {i}");
+        }
+
+        for (key, value) in [
+            ("tile_fallbacks", json!({"é":["f_case"],"B":["t_dirt"]})),
+            ("tile_fallbacks", json!({"é":["f_rack"],"B":["t_mud"]})),
+            ("tile_symbols", json!({"é":"[","B":"."})),
+            ("tile_symbols", json!({"é":"{","B":","})),
+            ("terrain_below", json!({"é":"C"})),
+            ("terrain_below", json!({})),
+        ] {
+            let mut extra = base();
+            extra[key] = value;
+            let next = scene(extra.clone(), Some(&old));
+            assert_ne!(old.cells[2], next.cells[2], "{extra}");
+            assert_eq!(next.cells, scene(extra.clone(), None).cells, "{extra}");
+        }
+        let mut renamed = base();
+        renamed["viewport"]["palette"]["é"] = json!("f_crate");
+        assert_eq!(scene(renamed, Some(&old)).cells[2].id, "f_crate");
+        // A rewind starts an epoch, which shares nothing with the one it leaves.
+        let mut rewound = base();
+        rewound["epoch"] = json!(2);
+        let rewound = scene(rewound, Some(&old));
+        assert!(!Arc::ptr_eq(&old.cells[2], &rewound.cells[2]));
+        assert_eq!(old.cells, rewound.cells);
+    }
+
+    #[test]
+    fn items_on_hidden_squares_are_not_listed() {
+        let item = |id: &str, ground: Value, can_take: bool| {
+            json!({"ground":ground,"can_take":can_take,
+                "item":{"id":id,"name":id,"worn":false,"mass_g":1}})
+        };
+        let mut extra = recalled(json!([run(2, "é")]));
+        extra["viewport"]["inventory"] = json!({"items":[
+            item("on_memory", json!([2, 0, 0]), true),
+            item("on_unknown", json!([4, 0, 0]), true),
+            item("in_sight", json!([1, 0, 0]), true),
+            item("out_of_reach", json!([2, 1, 0]), false),
+            item("carried", Value::Null, false),
+        ]});
+        let shown = scene(extra.clone(), None);
+        // The sidebar reads the frame's items, the item windows the two lists.
+        let items = |scene: &Scene| -> Vec<String> {
+            let inventory = scene.frame.viewport.inventory.as_ref().unwrap();
+            inventory.items.iter().map(|g| g.item.id.clone()).collect()
+        };
+        assert_eq!(items(&shown), ["in_sight", "out_of_reach", "carried"]);
+        assert_eq!(shown.ground.ids, ["in_sight"]);
+        assert_eq!(shown.inventory.ids, ["carried"]);
+        assert_eq!(shown.cells[1].id, "in_sight");
+        assert_eq!(shown.cells[7].id, "out_of_reach");
+        assert_eq!(shown.cells[2].id, "f_shelf");
+        assert!(shown.cells[4].layers.is_empty());
+
+        // Without vision every square shows, and so does every item.
+        extra["viewport"]["rows"] = json!(["ABCCC", "CABCC"]);
+        extra["vision"] = Value::Null;
+        let open = scene(extra, None);
+        assert_eq!(items(&open).len(), 5);
+        assert_eq!(open.ground.ids, ["on_memory", "on_unknown", "in_sight"]);
+    }
+
+    #[test]
+    fn a_moved_view_shares_a_memory_only_at_its_own_square() {
+        let moved = |mask: &str, remembered: Value| {
+            let mut extra = seen(mask, json!([]));
+            extra["viewport"]["origin"] = json!([1, 0, 0]);
+            extra["viewport"]["rows"] = json!(["BCC"]);
+            extra["viewport"]["actors"] = json!([]);
+            extra["viewport"]["palette"] = json!({"A":"t_grate","B":"t_soil","C":"t_floor"});
+            extra["vision"]["remembered"] = remembered;
+            extra
+        };
+        let mut before = seen("101", json!([]));
+        before["vision"]["remembered"] = json!([run(1, "A")]);
+        let before = scene(before, None);
+        for (extra, id) in [
+            (moved("111", json!([])), "t_soil"),
+            (moved("011", json!([])), ""),
+            (moved("011", json!([run(0, "C")])), "t_floor"),
+            (moved("001", json!([run(0, "AA")])), "t_grate"),
+        ] {
+            let next = scene(extra.clone(), Some(&before));
+            assert_eq!(next.cells[0].id, id);
+            let shared = Arc::ptr_eq(&before.cells[1], &next.cells[0]);
+            assert_eq!(shared, id == "t_grate", "{id}");
+            assert!(!Arc::ptr_eq(&before.cells[1], &next.cells[1]), "{id}");
+            assert_eq!(next.cells, scene(extra, None).cells, "{id}");
+        }
+    }
+
+    #[test]
+    fn malformed_memory_is_an_error() {
+        let error =
+            |remembered: &Value| Scene::from_frame(frame(recalled(remembered.clone())), None).err();
+        for good in [
+            json!([]),
+            json!([run(2, "éM"), run(8, "_")]),
+            json!([run(2, "é"), run(3, "MM"), run(5, "M")]),
+        ] {
+            assert!(error(&good).is_none(), "{good}");
+        }
+        for bad in [
+            json!([run(2, "")]),
+            json!([run(4, "MM")]),
+            json!([run(8, "MMM")]),
+            json!([run(10, "M")]),
+            json!([run(u16::MAX, "M")]),
+            json!([run(8, "M"), run(2, "M")]),
+            json!([run(2, "MM"), run(3, "M")]),
+            json!([run(2, "M"), run(2, "M")]),
+            json!([run(0, "A")]),
+            json!([run(1, "MM")]),
+            json!([run(2, "MZ")]),
+        ] {
+            assert!(error(&bad).is_some(), "{bad}");
+        }
+        for start in [json!(-1), json!(65536), json!(1.5), Value::Null] {
+            let wire = json!({"start":start,"tiles":"M"});
+            assert!(serde_json::from_value::<Run>(wire).is_err(), "{start}");
         }
     }
 }
