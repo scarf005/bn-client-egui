@@ -7,6 +7,7 @@ use std::time::Instant;
 struct Stacks {
     items: Vec<String>,
     styled: std::cell::Cell<usize>,
+    visited: std::cell::Cell<usize>,
     dropped: Option<String>,
 }
 
@@ -18,6 +19,7 @@ impl GameModel for Stacks {
         Pos { x: 128, y: 128 }
     }
     fn cell(&self, _: Pos) -> Cell {
+        self.visited.set(self.visited.get() + 1);
         Cell {
             glyph: '.',
             ..Default::default()
@@ -69,6 +71,7 @@ fn inventory(count: usize) -> Harness<'static, App<Stacks>> {
     let model = Stacks {
         items: (0..count).map(|i| format!("Stack {i}")).collect(),
         styled: 0.into(),
+        visited: 0.into(),
         dropped: None,
     };
     let mut h = Harness::builder()
@@ -123,4 +126,15 @@ fn only_visible_rows_are_styled_and_scrolled_buttons_keep_their_item_ids() {
     h.get_by_label("Drop Stack 99999").click();
     h.run_steps(3);
     assert_eq!(h.state().model.dropped.as_deref(), Some("Stack 99999"));
+}
+
+#[test]
+fn oversized_flat_maps_fetch_only_the_visible_window_and_margin() {
+    let mut h = inventory(1);
+    h.state().model.visited.set(0);
+    h.run_steps(1);
+    let visited = h.state().model.visited.get();
+    // Even the full 1440 by 960 viewport plus glyph overhang is below 6000
+    // squares at 16 points. The other 59000 squares must not be cloned.
+    assert!((1..6000).contains(&visited), "fetched {visited} cells");
 }

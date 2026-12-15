@@ -122,9 +122,40 @@ impl<M: GameModel> App<M> {
                     .filter(|p| reach.intersects(d.tile(*p)))
                     .collect::<Vec<_>>()
             }
-            None => (0..canvas.size.y)
-                .flat_map(|y| (0..canvas.size.x).map(move |x| Pos { x, y }))
-                .collect(),
+            None => {
+                // Large views can extend far past the panel. Clip before asking the model
+                // for a cell: each one may own several strings and sprite layers.
+                let reach = self
+                    .display
+                    .tileset()
+                    .filter(|_| tiles)
+                    .map_or(1.0, |(set, _)| {
+                        let pixel = set.tile.0.min(set.tile.1).max(1) as f32;
+                        set.sheets.iter().fold(1.0_f32, |pad, sheet| {
+                            let offset = sheet
+                                .offset
+                                .0
+                                .unsigned_abs()
+                                .max(sheet.offset.1.unsigned_abs());
+                            let size = sheet.sprite.0.max(sheet.sprite.1) as f32 * sheet.pixelscale;
+                            pad.max((offset as f32 + size) / pixel)
+                        })
+                    });
+                let clip = painter.clip_rect().expand(reach * canvas.cell_px);
+                let lo = (clip.min - canvas.rect.min) / canvas.cell_px;
+                let hi = (clip.max - canvas.rect.min) / canvas.cell_px;
+                let axis = |min: f32, max: f32, end: i32| {
+                    if canvas.view.is_some() {
+                        0..end
+                    } else {
+                        (min.floor() as i32).max(0)..(max.ceil() as i32).min(end)
+                    }
+                };
+                let xs = axis(lo.x, hi.x, canvas.size.x);
+                axis(lo.y, hi.y, canvas.size.y)
+                    .flat_map(|y| xs.clone().map(move |x| Pos { x, y }))
+                    .collect()
+            }
         };
         let font = egui::FontId::monospace(match canvas.diamond {
             Some(_) => canvas.cell_px / 2.0 - 2.0,
