@@ -131,6 +131,34 @@ fn line(ui: &mut Ui, runs: &[(usize, Color, &str)]) {
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
 }
 
+/// One accessible field of the character panel. The value starts at the panel's column, or as far left of
+/// it as it needs to end inside the panel, and moves below a label it would meet. Only a text wider than
+/// the whole panel wraps.
+fn field(ui: &mut Ui, [label, value]: &[String; 2]) {
+    let width = ui.available_width();
+    let column = COL * if width < 255. { 16. } else { 20. };
+    let layout = |text: &str, color| {
+        let width = width.max(COL);
+        ui.painter().layout(text.to_owned(), MONO, color, width)
+    };
+    let (name, text) = (layout(label, GRAY), layout(value, Color::WHITE));
+    let x = column.min(width - text.size().x).max(0.);
+    let beside = value.is_empty() || x >= name.size().x + COL || label.is_empty();
+    let y = if beside { 0. } else { name.size().y };
+    // A line of the font may be taller than its row, where it is centred.
+    let excess = name.size().y / name.rows.len() as f32 - ROW;
+    let height = name.size().y.max(y + text.size().y) - excess;
+    let (r, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let at = r.min - vec2(0., excess / 2.);
+    ui.painter().galley(at, name, GRAY);
+    ui.painter().galley(at + vec2(x, y), text, Color::WHITE);
+    let texts = [label.as_str(), value]
+        .into_iter()
+        .filter(|t| !t.is_empty());
+    let text = texts.collect::<Vec<_>>().join(" ");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &text));
+}
+
 fn status(ui: &mut Ui, frame: &Frame, colors: &Palette, wide: bool) {
     let rows: &[&[&str]] = if wide {
         &[
@@ -383,9 +411,8 @@ fn panel(ui: &mut Ui, model: &mut ExpGameModel, kind: PanelKind) {
     ui.separator();
     let f = &model.scene.frame;
     if kind == PanelKind::Character {
-        for [label, value] in &f.character {
-            let col = if ui.available_width() < 255. { 16 } else { 20 };
-            line(ui, &[(0, GRAY, label), (col, Color::WHITE, value)]);
+        for entry in &f.character {
+            field(ui, entry);
         }
         return;
     }
@@ -485,6 +512,8 @@ mod tests {
     const NARROW: ([f32; 2], f32) = ([640., 320.], 256.);
     const WIDE: ([f32; 2], f32) = ([1280., 880.], 352.);
 
+    type App = bn_client_egui::App<ExpGameModel>;
+
     /// The readouts of a session, by key: label, value and state as the server words them.
     fn readouts() -> Value {
         let fields = [
@@ -566,11 +595,13 @@ mod tests {
         h
     }
 
-    /// A text of the sidebar: its first cell, its bounds and the bounds it is clipped to.
+    /// A text: its first cell in the sidebar, its bounds and the bounds it is clipped to.
     struct Run {
         text: String,
         column: f32,
         rect: Rect,
+        /// The bounds of its glyphs alone: a line is taller than its row.
+        ink: Rect,
         clip: Rect,
     }
 
@@ -580,7 +611,7 @@ mod tests {
         }
     }
 
-    fn runs(h: &Harness, (size, width): ([f32; 2], f32)) -> Vec<Run> {
+    fn runs<S>(h: &Harness<S>, (size, width): ([f32; 2], f32)) -> Vec<Run> {
         let shapes = &h.output().shapes;
         shapes
             .iter()
@@ -591,6 +622,7 @@ mod tests {
                         text: t.galley.text().to_owned(),
                         column: (rect.left() - (size[0] - width)) / COL,
                         rect,
+                        ink: t.visual_bounding_rect(),
                         clip: s.clip_rect,
                     })
                 }
@@ -692,6 +724,110 @@ mod tests {
                     assert!(run.clip.right() <= next.rect.left(), "{view:?}");
                 }
             }
+        }
+    }
+
+    /// The sheet of a session: label and value as the server words them.
+    const SHEET: [[&str; 2]; 12] = [
+        ["Strength", "8"],
+        ["Speed", "100"],
+        ["Stamina", "10000/10000"],
+        ["Carried mass", "0 g"],
+        ["Position", "8, 6, 0"],
+        ["Elapsed time", "3600 s"],
+        ["Morale", "+9"],
+        ["Air", "10.0 °C"],
+        ["Torso", "36.8 °C"],
+        ["Wet parts", "6"],
+        ["Food energy", "72784 kJ"],
+        ["Water", "1500 mL"],
+    ];
+
+    /// The texts of `fields` in the character window the app opens for its key, labels and values in
+    /// turn. Every one has to be whole, inside the window and clear of the others.
+    fn sheet(view: ([f32; 2], f32), fields: &[[&str; 2]]) -> (Harness<'static, App>, Vec<Run>) {
+        let mut model = model(&json!({}));
+        let frame = &mut Arc::get_mut(&mut model.scene).unwrap().frame;
+        frame.character = fields.iter().map(|f| f.map(str::to_owned)).collect();
+        let binding = json!([{"id":"player_data","name":"Character","keys":["@"],"action":null}]);
+        frame.bindings = serde_json::from_value(binding).unwrap();
+        let mut configured = false;
+        let mut h = Harness::builder().with_size(view.0).build_ui_state(
+            move |ui, app: &mut App| {
+                if !std::mem::replace(&mut configured, true) {
+                    super::super::configure(ui.ctx(), None);
+                }
+                app.show(ui);
+            },
+            super::super::app(model),
+        );
+        h.run_steps(3);
+        h.event(egui::Event::Text("@".into()));
+        h.run_steps(5);
+
+        let texts: Vec<_> = fields.iter().flatten().filter(|t| !t.is_empty()).collect();
+        let mut runs = runs(&h, view);
+        runs.retain(|r| texts.iter().any(|t| **t == r.text));
+        let drawn: Vec<_> = runs.iter().map(|r| &r.text).collect();
+        assert_eq!(drawn, texts, "{view:?}");
+        let cut: Vec<_> = runs.iter().filter(|r| r.cut()).map(|r| &r.text).collect();
+        assert!(cut.is_empty(), "{view:?} cuts {cut:?}");
+        for (i, a) in runs.iter().enumerate() {
+            for b in &runs[i + 1..] {
+                let covered = a.ink.intersect(b.ink).is_positive();
+                assert!(
+                    !covered,
+                    "{view:?}: {} {:?} covers {} {:?}",
+                    a.text, a.ink, b.text, b.ink
+                );
+            }
+        }
+        (h, runs)
+    }
+
+    #[test]
+    fn character_values_are_whole_in_every_window() {
+        for view in [([640., 840.], 256.), HALF, WIDE] {
+            let (h, _) = sheet(view, &SHEET);
+            for [label, value] in SHEET {
+                h.get_by_label(&format!("{label} {value}"));
+            }
+        }
+    }
+
+    #[test]
+    fn wide_character_values_share_a_column() {
+        let (_h, runs) = sheet(WIDE, &SHEET);
+        for (i, field) in runs.chunks(2).enumerate() {
+            let offset = |r: &Run| r.rect.min - runs[0].rect.min;
+            let top = i as f32 * (ROW + 2.);
+            assert_eq!(offset(&field[0]), vec2(0., top), "{}", field[0].text);
+            assert_eq!(offset(&field[1]), vec2(20. * COL, top), "{}", field[1].text);
+        }
+    }
+
+    #[test]
+    fn arbitrary_character_fields_never_overlap() {
+        let long = "9".repeat(60);
+        let fields = [
+            [long.as_str(), "8"],
+            ["Air", &long],
+            [&long, &long],
+            [
+                "A label of many words, longer than its column",
+                "and a value of as many words",
+            ],
+            ["이동 속도", "아주 빠르게 움직이고 있습니다"],
+            ["Lines", "one\ntwo"],
+            ["Empty", ""],
+            ["", "unlabelled"],
+            ["Last", "+9"],
+        ];
+        for view in [HALF, NARROW, WIDE] {
+            let (h, _) = sheet(view, &fields);
+            h.get_by_label(&format!("Air {long}"));
+            h.get_by_label("Empty");
+            h.get_by_label("unlabelled");
         }
     }
 }
