@@ -102,14 +102,8 @@ fn menu_item(ui: &mut egui::Ui, text: &str) -> bool {
 pub struct GameLayout<M> {
     pub width: fn(&egui::Context, f32) -> f32,
     pub settings: fn(&mut egui::Ui, &M),
-    pub sidebar: fn(&mut egui::Ui, &M) -> SidebarClick,
+    pub sidebar: fn(&mut egui::Ui, &M),
     pub panel: fn(&mut egui::Ui, &mut M, PanelKind),
-}
-
-pub enum SidebarClick {
-    None,
-    Actions,
-    Settings,
 }
 
 pub struct App<M: GameModel> {
@@ -467,16 +461,15 @@ impl<M: GameModel> App<M> {
                     let rect = ui.available_rect_before_wrap();
                     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect));
                     inner.set_clip_rect(rect.intersect(ui.clip_rect()));
-                    let click = (layout.sidebar)(&mut inner, &self.model);
-                    ui.allocate_rect(rect, egui::Sense::hover());
-                    click
+                    (layout.sidebar)(&mut inner, &self.model);
+                    ui.allocate_rect(rect, egui::Sense::click())
                 });
             self.sidebar = Some((SidebarSide::Right, sidebar.response.rect));
-            match sidebar.inner {
-                SidebarClick::Settings => self.client_settings = !self.client_settings,
-                SidebarClick::Actions => self.palette = self.palette.is_none().then(String::new),
-                SidebarClick::None => (),
-            }
+            sidebar.inner.context_menu(|ui| {
+                if self.client_buttons(ui) {
+                    ui.close();
+                }
+            });
         } else {
             self.standard_sidebar(ui);
             crate::toolbar::show(ui, &mut self.model);
@@ -581,13 +574,16 @@ impl<M: GameModel> App<M> {
     }
 
     /// The action palette's and the client settings' buttons.
-    fn client_buttons(&mut self, ui: &mut egui::Ui) {
+    fn client_buttons(&mut self, ui: &mut egui::Ui) -> bool {
         if ui.button(tr("Actions")).clicked() {
             self.palette = self.palette.is_none().then(String::new);
+            return true;
         }
         if ui.button(tr("Client settings")).clicked() {
             self.client_settings = !self.client_settings;
+            return true;
         }
+        false
     }
 
     /// The command's name and stage is announced politely, with nothing drawn for it; only one that failed, or

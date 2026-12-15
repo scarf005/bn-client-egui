@@ -256,13 +256,10 @@ impl Scene {
             "take",
             "drop",
             "ground",
-            "controls",
             "log",
             "player",
             "worn",
             "carried",
-            "settings_key",
-            "settings_hint",
             "sidebar_heading",
             "narrow",
             "minimap",
@@ -270,8 +267,6 @@ impl Scene {
             "newest",
             "limbs",
             "mass",
-            "actions_key",
-            "actions_hint",
         ] {
             if !labels.contains_key(key) {
                 return Err(io::Error::other(format!("missing field {key}")));

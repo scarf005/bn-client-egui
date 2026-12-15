@@ -29,7 +29,8 @@ The gameplay view follows BN's `labels` and `labels-narrow` layouts in `src/pane
 The right edge holds 44 or 32 columns of status, a scrolling message history, compass
 and a pixel map of the current viewport. It does not reserve a top bar or permanent
 item lists. Press } to change the width, toggle sections or reverse the message order
-for this session. Ctrl+P opens actions. The compass counts actors in the viewport.
+for this session. Ctrl+P opens actions. Right-click the sidebar to access either menu.
+The log starts empty and follows the current branch. The compass counts actors in the viewport.
 It has no overmap or visibility simulation. Missing states such as weather remain absent.
 The default JSON-RPC executable keeps its upstream layout.
 

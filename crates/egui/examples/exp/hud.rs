@@ -1,12 +1,7 @@
 //! The BN labels sidebar. Native wide panels use 44 terminal columns and narrow ones 32.
 //! Data and actions are supplied by Desktop. The only local map is a thumbnail of the current view.
 use super::{ExpGameModel, Frame};
-use bn_client_egui::{
-    GameModel, Rgb,
-    app::{GameLayout, SidebarClick},
-    colors::ColorMap,
-    protocol::PanelKind,
-};
+use bn_client_egui::{GameModel, Rgb, app::GameLayout, colors::ColorMap, protocol::PanelKind};
 use eframe::egui::{self, Align2, Color32 as Color, FontId, Rect, Sense, Ui, pos2, vec2};
 use std::path::Path;
 
@@ -103,20 +98,9 @@ impl Palette {
 
 /// One accessible line. Every text run is clipped to its own cells so even a very
 /// large value cannot move or cover the next column.
-fn line(ui: &mut Ui, runs: &[(usize, Color, &str)], click: bool) -> bool {
-    let (r, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), ROW),
-        if click {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
+fn line(ui: &mut Ui, runs: &[(usize, Color, &str)]) {
+    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
     let mut label = String::new();
-    if click && response.hovered() {
-        ui.painter()
-            .rect_filled(r, 0., ui.visuals().selection.bg_fill);
-    }
     for (i, &(column, color, text)) in runs.iter().enumerate() {
         if text.is_empty() {
             continue;
@@ -140,18 +124,7 @@ fn line(ui: &mut Ui, runs: &[(usize, Color, &str)], click: bool) -> bool {
         }
         label.push_str(text);
     }
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            if click {
-                egui::WidgetType::Button
-            } else {
-                egui::WidgetType::Label
-            },
-            true,
-            &label,
-        )
-    });
-    response.clicked()
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
 }
 
 fn status(ui: &mut Ui, frame: &Frame, colors: &Palette, wide: bool) {
@@ -190,7 +163,7 @@ fn status(ui: &mut Ui, frame: &Frame, colors: &Palette, wide: bool) {
             runs.push((x + places + 2, colors.text(&f.state), f.value.as_str()));
         }
         if !runs.is_empty() {
-            line(ui, &runs, false);
+            line(ui, &runs);
         }
     };
     let skip = if hide_limbs {
@@ -233,7 +206,7 @@ fn compass(ui: &mut Ui, frame: &Frame, colors: &Palette, wide: bool) {
             runs.push((x + 6, colors.text("info"), npc));
             runs.push((x + 10, colors.text("notice"), monster));
         }
-        line(ui, &runs, false);
+        line(ui, &runs);
     }
     if let (Some(n), Some(m)) = (
         frame.readouts.get("residents"),
@@ -247,7 +220,6 @@ fn compass(ui: &mut Ui, frame: &Frame, colors: &Palette, wide: bool) {
                 (17, Color::YELLOW, &m.value),
                 (22, GRAY, &m.label),
             ],
-            false,
         );
     }
 }
@@ -307,23 +279,11 @@ fn thumbnail(ui: &mut Ui, model: &ExpGameModel, side: f32) {
     p.circle_filled(center, 2.5, Color::WHITE);
 }
 
-fn sidebar(ui: &mut Ui, model: &ExpGameModel) -> SidebarClick {
+fn sidebar(ui: &mut Ui, model: &ExpGameModel) {
     let f = &model.scene.frame;
     let wide = ui.available_width() >= 44. * COL - 1.;
     let colors = Palette::get(ui);
     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-    let mut click = SidebarClick::None;
-    let labels = &f.labels;
-    if line(
-        ui,
-        &[
-            (1, GREEN, &labels["settings_key"]),
-            (9, Color::WHITE, &labels["settings_hint"]),
-        ],
-        true,
-    ) {
-        click = SidebarClick::Settings;
-    }
     let opts = options(ui.ctx());
     let compact = ui.available_height() < 35. * ROW || opts.hide_minimap;
     let status_height = (ui.available_height() - 10. * ROW).max(ROW * 3.);
@@ -332,16 +292,6 @@ fn sidebar(ui: &mut Ui, model: &ExpGameModel) -> SidebarClick {
         .max_height(status_height)
         .auto_shrink([false, true])
         .show(ui, |ui| status(ui, f, &colors, wide));
-    if line(
-        ui,
-        &[
-            (1, GREEN, &labels["actions_key"]),
-            (9, Color::WHITE, &labels["actions_hint"]),
-        ],
-        true,
-    ) {
-        click = SidebarClick::Actions;
-    }
     let side = if compact {
         0.
     } else {
@@ -412,7 +362,6 @@ fn sidebar(ui: &mut Ui, model: &ExpGameModel) -> SidebarClick {
             ui.available_height().max(0.).min(ui.available_width()),
         );
     }
-    click
 }
 
 fn panel(ui: &mut Ui, model: &mut ExpGameModel, kind: PanelKind) {
@@ -422,7 +371,7 @@ fn panel(ui: &mut Ui, model: &mut ExpGameModel, kind: PanelKind) {
     if kind == PanelKind::Character {
         for [label, value] in &f.character {
             let col = if ui.available_width() < 255. { 16 } else { 20 };
-            line(ui, &[(0, GRAY, label), (col, Color::WHITE, value)], false);
+            line(ui, &[(0, GRAY, label), (col, Color::WHITE, value)]);
         }
         return;
     }
@@ -451,7 +400,6 @@ fn panel(ui: &mut Ui, model: &mut ExpGameModel, kind: PanelKind) {
                         (0, CYAN, &f.labels[section]),
                         (right.saturating_sub(7), GRAY, &f.labels["mass"]),
                     ],
-                    false,
                 );
             }
             let item = &gear.item;
@@ -500,7 +448,6 @@ fn panel(ui: &mut Ui, model: &mut ExpGameModel, kind: PanelKind) {
                         (0, Color::WHITE, &item.name),
                         (right.saturating_sub(mass.len()), GRAY, &mass),
                     ],
-                    false,
                 );
             }
         }

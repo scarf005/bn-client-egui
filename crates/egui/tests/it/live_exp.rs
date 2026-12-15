@@ -317,6 +317,29 @@ fn sidebar_options_and_context_keys() {
     let start = at(&h);
     let first = h.state().map_squares().unwrap();
     assert!(h.query_by_label("Drop Flashlight").is_none());
+    for hint in ["Press ", "Ctrl+P", "You are in ", "are in the area."] {
+        assert!(h.query_by_label_contains(hint).is_none(), "{hint}");
+    }
+    let pos = egui::pos2(1250., 100.);
+    h.hover_at(pos);
+    h.run_steps(2);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(1);
+    }
+    settle(&mut h);
+    h.get_by_label("Actions");
+    h.get_by_label("Client settings").click();
+    settle(&mut h);
+    window(&h, "Client settings");
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert!(h.query_by_label("Actions").is_none());
     key(&mut h, "}");
     window(&h, "Client settings");
     h.get_by_label("Narrow sidebar").click();
