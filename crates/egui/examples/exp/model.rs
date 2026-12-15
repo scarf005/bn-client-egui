@@ -63,6 +63,12 @@ struct Frame {
     character: Vec<[String; 2]>,
     carried: Vec<[String; 2]>,
     terrain_below: BTreeMap<char, char>,
+    /// By palette key, the tile ids to try in order after the palette's own.
+    #[serde(default)]
+    tile_fallbacks: BTreeMap<char, Vec<String>>,
+    /// By palette key, the symbol the thing has in the game, which the key itself need not be.
+    #[serde(default)]
+    tile_symbols: BTreeMap<char, char>,
     labels: BTreeMap<String, String>,
 }
 
@@ -287,12 +293,14 @@ impl Scene {
             Ok((p.y * size.x + p.x) as usize)
         };
         // A cell is reusable only at the same absolute position, with identical terrain,
-        // actor and palette. Rebuild player and dropped-item squares on both sides of
-        // a move, including a rewind. Only the preceding view is retained.
+        // actor, palette and tile lookups. Rebuild player and dropped-item squares on both
+        // sides of a move, including a rewind. Only the preceding view is retained.
         let previous = previous.filter(|p| {
             p.frame.viewport.origin[2] == v.origin[2]
                 && p.frame.viewport.palette == v.palette
                 && p.frame.terrain_below == frame.terrain_below
+                && p.frame.tile_fallbacks == frame.tile_fallbacks
+                && p.frame.tile_symbols == frame.tile_symbols
                 && p.frame.labels == frame.labels
                 && p.frame.epoch == frame.epoch
         });
@@ -311,6 +319,8 @@ impl Scene {
         {
             dynamic[index(at)?] = true;
         }
+        let fallbacks = |key: &char| frame.tile_fallbacks.get(key).cloned().unwrap_or_default();
+        let symbol = |key: &char| frame.tile_symbols.get(key).copied();
         let mut reused = vec![false; count];
         let mut cells = Vec::with_capacity(count);
         for (y, row) in v.rows.iter().enumerate() {
@@ -348,9 +358,15 @@ impl Scene {
                     _ => Rgb(179, 159, 127),
                 };
                 let mut cell = Cell::default();
-                let mut terrain = layer(id, ch, color);
-                if let Some(base) = frame.terrain_below.get(&ch).and_then(|g| v.palette.get(g)) {
-                    let mut ground = layer(base, '\0', color);
+                let mut terrain = layer(id, symbol(&ch).unwrap_or(ch), color);
+                terrain.fallbacks = fallbacks(&ch);
+                if let Some((key, base)) = frame
+                    .terrain_below
+                    .get(&ch)
+                    .and_then(|g| v.palette.get_key_value(g))
+                {
+                    let mut ground = layer(base, symbol(key).unwrap_or('\0'), color);
+                    ground.fallbacks = fallbacks(key);
                     ground.terrain = true;
                     cell.layers.push(ground);
                 } else {
@@ -733,5 +749,124 @@ impl GameModel for ExpGameModel {
             self.log.remove(0);
         }
         self.log.push(line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A wire frame of one row: a grate `A` over soil `B`, soil alone, and the player on floor `C`.
+    /// The fields of `extra` are added or replace these.
+    fn frame(extra: Value) -> Frame {
+        let labels: BTreeMap<_, _> = [
+            "inventory",
+            "character",
+            "take",
+            "drop",
+            "ground",
+            "log",
+            "player",
+            "worn",
+            "carried",
+            "sidebar_heading",
+            "narrow",
+            "minimap",
+            "compass",
+            "newest",
+            "limbs",
+            "mass",
+        ]
+        .map(|key| (key, key))
+        .into();
+        let mut wire = json!({
+            "session":"tiles","actor":"player","epoch":1,"revision":1,"position":[2, 0, 0],
+            "viewport":{"origin":[0, 0, 0],"rows":["ABC"],"actors":[],"inventory":null,
+                "palette":{"A":"t_grate","B":"t_soil","C":"t_floor"}},
+            "bindings":[],"readouts":{},"history":[],"bearings":[],"status":[],"character":[],
+            "carried":[],"terrain_below":{"A":"B"},"labels":labels
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            wire[key] = value.clone();
+        }
+        serde_json::from_str(&wire.to_string()).unwrap()
+    }
+
+    fn scene(extra: Value, previous: Option<&Scene>) -> Scene {
+        Scene::from_frame(frame(extra), previous).unwrap()
+    }
+
+    fn mapped() -> Value {
+        json!({
+            "tile_fallbacks":{"A":["t_grate_b", "t_grate_a"],"B":["t_dirt"]},
+            "tile_symbols":{"A":"#","B":"."}
+        })
+    }
+
+    #[test]
+    fn tile_alternatives_and_symbols_reach_both_terrain_layers() {
+        let scene = scene(mapped(), None);
+        let [grate, soil] = [&scene.cells[0], &scene.cells[1]];
+        assert_eq!((grate.glyph, grate.id.as_str()), ('#', "t_grate"));
+        assert_eq!(grate.desc, "t_grate");
+        let [below, top] = grate.layers.as_slice() else {
+            panic!("{:?}", grate.layers);
+        };
+        assert_eq!((below.id.as_str(), below.glyph), ("t_soil", '.'));
+        assert_eq!(below.fallbacks, ["t_dirt"]);
+        assert!(below.terrain && !top.terrain);
+        assert_eq!((top.id.as_str(), top.glyph), ("t_grate", '#'));
+        assert_eq!(top.fallbacks, ["t_grate_b", "t_grate_a"]);
+
+        assert_eq!((soil.glyph, soil.id.as_str()), ('.', "t_soil"));
+        assert_eq!(soil.layers[0].fallbacks, ["t_dirt"]);
+        // The player's own sprite stays on top of a square without an entry in either map.
+        let player = &scene.cells[2];
+        assert_eq!((player.glyph, player.layers[0].glyph), ('@', 'C'));
+    }
+
+    #[test]
+    fn frames_without_tile_lookups_keep_the_palette_keys() {
+        let scene = scene(json!({}), None);
+        let grate = &scene.cells[0];
+        assert_eq!((grate.glyph, grate.id.as_str()), ('A', "t_grate"));
+        let glyphs: Vec<_> = grate.layers.iter().map(|l| l.glyph).collect();
+        assert_eq!(glyphs, ['\0', 'A']);
+        assert!(grate.layers.iter().all(|l| l.fallbacks.is_empty()));
+        assert_eq!(scene.cells[1].glyph, 'B');
+    }
+
+    #[test]
+    fn cells_are_shared_until_a_tile_lookup_or_layer_changes() {
+        let old = scene(mapped(), None);
+        let same = scene(mapped(), Some(&old));
+        for i in 0..2 {
+            assert!(Arc::ptr_eq(&old.cells[i], &same.cells[i]), "cell {i}");
+        }
+        let with = |key: &str, value: Value| {
+            let mut extra = mapped();
+            extra[key] = value;
+            extra
+        };
+        let changes = [
+            with(
+                "tile_fallbacks",
+                json!({"A":["t_grate_a", "t_grate_b"],"B":["t_dirt"]}),
+            ),
+            with(
+                "tile_fallbacks",
+                json!({"A":["t_grate_b", "t_grate_a"],"B":["t_mud"]}),
+            ),
+            with("tile_symbols", json!({"A":"+","B":"."})),
+            with("tile_symbols", json!({"A":"#","B":","})),
+            with("terrain_below", json!({"A":"C"})),
+            with("terrain_below", json!({})),
+            json!({}),
+        ];
+        for extra in changes {
+            let next = scene(extra.clone(), Some(&old));
+            assert_ne!(old.cells[0], next.cells[0], "{extra}");
+            assert_eq!(next.cells, scene(extra.clone(), None).cells, "{extra}");
+        }
     }
 }
