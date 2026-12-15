@@ -1,8 +1,9 @@
 //! An independent protocol-v1 client. The server is an executable, never a linked library.
+mod menu;
 mod model;
 use clap::Parser;
 use eframe::egui;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 struct Options {
@@ -14,11 +15,38 @@ struct Options {
     bn_root: Option<PathBuf>,
     #[arg(long)]
     state: Option<PathBuf>,
+    /// Open the main menu this JSON file describes. Its entries replace --scenario and --state.
+    #[arg(long, conflicts_with = "state")]
+    menu: Option<PathBuf>,
+}
+
+enum Start {
+    Game(Box<model::ExpGameModel>),
+    Menu(menu::Descriptor),
+}
+
+/// The running game, drawn with the tiles of the BN checkout at `bn_root` if there is one.
+fn game(
+    model: model::ExpGameModel,
+    bn_root: Option<&Path>,
+) -> bn_client_egui::App<model::ExpGameModel> {
+    let app = model::app(model);
+    match bn_root {
+        Some(path) => app.with_root(path.to_path_buf()),
+        None => app,
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Options::parse();
-    let model = model::ExpGameModel::connect(&args.server, &args.scenario, args.state.as_deref())?;
+    let start = match &args.menu {
+        Some(path) => Start::Menu(menu::Descriptor::load(path)?),
+        None => Start::Game(Box::new(model::ExpGameModel::connect(
+            &args.server,
+            &args.scenario,
+            args.state.as_deref(),
+        )?)),
+    };
     eframe::run_native(
         "Cataclysm-exp",
         eframe::NativeOptions {
@@ -27,11 +55,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         Box::new(move |cc| {
             model::configure(&cc.egui_ctx, args.bn_root.as_deref());
-            let app = model::app(model);
-            Ok(Box::new(match args.bn_root {
-                Some(path) => app.with_root(path),
-                None => app,
-            }))
+            Ok(match start {
+                Start::Game(model) => Box::new(game(*model, args.bn_root.as_deref())),
+                Start::Menu(descriptor) => Box::new(menu::Menu::new(menu::Setup {
+                    descriptor,
+                    server: args.server,
+                    bn_root: args.bn_root,
+                })),
+            })
         }),
     )?;
     Ok(())
