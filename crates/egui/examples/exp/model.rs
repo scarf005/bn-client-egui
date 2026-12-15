@@ -127,6 +127,8 @@ struct Inventory {
 #[derive(Deserialize)]
 struct Gear {
     item: Item,
+    /// The game's item type, which only picks the sprite. Entries of one type are still separate items.
+    type_id: Option<String>,
     ground: Option<[i32; 3]>,
     can_take: bool,
 }
@@ -554,7 +556,8 @@ impl Scene {
         let mut outfit = vec![];
         for gear in v.inventory.iter().flat_map(|inv| &inv.items) {
             let item = &gear.item;
-            let mut sprite = layer(&item.id, '*', Rgb(211, 156, 55));
+            let tile = gear.type_id.as_ref().unwrap_or(&item.id);
+            let mut sprite = layer(tile, '*', Rgb(211, 156, 55));
             sprite.item = true;
             if let Some(at) = gear.ground {
                 let cell = Arc::make_mut(&mut cells[index(at)?]);
@@ -563,7 +566,7 @@ impl Scene {
                     continue;
                 }
             } else if item.worn {
-                outfit.push(worn(&item.id));
+                outfit.push(worn(tile));
                 continue;
             }
             let list = if gear.can_take {
@@ -1527,6 +1530,120 @@ mod tests {
         let open = scene(extra, None);
         assert_eq!(items(&open).len(), 5);
         assert_eq!(open.ground.ids, ["on_memory", "on_unknown", "in_sight"]);
+    }
+
+    /// `frame` with these inventory entries.
+    fn stocked(items: &[Value]) -> Value {
+        json!({"viewport":{"origin":[0, 0, 0],"rows":["ABC"],"actors":[],
+            "inventory":{"items":items},
+            "palette":{"A":"t_grate","B":"t_soil","C":"t_floor"}}})
+    }
+
+    /// A rock within reach at `ground`, or a carried one.
+    fn rock(id: &str, ground: Option<[i32; 3]>) -> Value {
+        json!({"item":{"id":id,"name":"Rock","mass_g":400,"worn":false},
+            "type_id":"rock","ground":ground,"can_take":ground.is_some()})
+    }
+
+    const SOIL: Option<[i32; 3]> = Some([1, 0, 0]);
+
+    fn layer_ids(cell: &Cell) -> Vec<&str> {
+        cell.layers.iter().map(|l| l.id.as_str()).collect()
+    }
+
+    #[test]
+    fn items_of_one_type_are_moved_by_their_own_ids() {
+        let stones = [rock("stone-1", SOIL), rock("stone-2", SOIL)];
+        let mut bench = Bench::new(false);
+        bench.model.scene = Arc::new(scene(stocked(&stones), None));
+        let square = bench.model.cell(Pos { x: 1, y: 0 });
+        assert_eq!(layer_ids(&square), ["t_soil", "rock", "rock"]);
+        assert_eq!(bench.model.ground(), ["Rock", "Rock"]);
+        assert_eq!(bench.model.ground_ids(), ["stone-1", "stone-2"]);
+        for cell in bench.model.ground_cells() {
+            assert_eq!(layer_ids(cell), ["rock"]);
+        }
+
+        // A refused command leaves both where they are, and the same one can be asked for again.
+        let take = submitted(1, json!({"kind":"TakeItem","id":"stone-2"}));
+        let second = bench.model.item_ids(ItemListId::Ground, 1..2).remove(0);
+        bench.model.pick_up(&second);
+        assert_eq!(bench.sent(), [take.clone()]);
+        bench.answer(Update::Rejected("no".to_owned()));
+        assert_eq!(bench.model.ground_ids(), ["stone-1", "stone-2"]);
+        bench.model.pick_up(&second);
+        assert_eq!(bench.sent(), [take]);
+
+        let taken = stocked(&[rock("stone-1", SOIL), rock("stone-2", None)]);
+        let taken = scene(taken, Some(&bench.model.scene));
+        bench.answer(Update::Scene(Arc::new(taken)));
+        assert_eq!(bench.model.ground_ids(), ["stone-1"]);
+        assert_eq!(bench.model.inventory_ids(), ["stone-2"]);
+        assert_eq!(layer_ids(&bench.model.inventory_cells()[0]), ["rock"]);
+        let carried = bench.model.inventory_ids().remove(0);
+        bench.model.drop_item(&carried);
+        let drop = submitted(1, json!({"kind":"DropItem","id":"stone-2"}));
+        assert_eq!(bench.sent(), [drop]);
+    }
+
+    #[test]
+    fn items_without_a_type_are_drawn_by_their_own_ids() {
+        let mut absent = rock("absent", SOIL);
+        absent.as_object_mut().unwrap().remove("type_id");
+        let mut null = rock("null", None);
+        null["type_id"] = Value::Null;
+        let worn = |id: &str, type_id: Value| {
+            let mut gear = rock(id, None);
+            gear["item"]["worn"] = json!(true);
+            gear["type_id"] = type_id;
+            gear
+        };
+        let items = [
+            absent,
+            null,
+            worn("coat-1", json!("jacket")),
+            worn("boots", Value::Null),
+        ];
+        let scene = scene(stocked(&items), None);
+        assert_eq!(layer_ids(&scene.cells[1]), ["t_soil", "absent"]);
+        assert_eq!(layer_ids(&scene.ground.cells[0]), ["absent"]);
+        assert_eq!(layer_ids(&scene.inventory.cells[0]), ["null"]);
+        assert_eq!(scene.inventory.ids, ["null"]);
+        let outfit = &scene.cells[2].layers[2..];
+        let drawn = outfit.iter().map(|l| (l.id.as_str(), l.fallbacks.concat()));
+        assert_eq!(
+            drawn.collect::<Vec<_>>(),
+            [
+                ("overlay_male_worn_jacket", "overlay_worn_jacket".to_owned()),
+                ("overlay_male_worn_boots", "overlay_worn_boots".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn item_sprites_never_outlive_their_frame() {
+        let mut pebble = rock("stone-1", SOIL);
+        pebble["type_id"] = json!("pebble");
+        let mut untyped = pebble.clone();
+        untyped["type_id"] = Value::Null;
+        // Each frame follows the one before it. Only the last two are alike on the item's square.
+        let frames = [
+            (vec![rock("stone-1", SOIL)], vec!["t_soil", "rock"]),
+            (vec![pebble], vec!["t_soil", "pebble"]),
+            (vec![untyped], vec!["t_soil", "stone-1"]),
+            (vec![rock("stone-1", None)], vec!["t_soil"]),
+            (vec![], vec!["t_soil"]),
+        ];
+        let mut old = scene(stocked(&[]), None);
+        for (n, (items, drawn)) in frames.into_iter().enumerate() {
+            let next = scene(stocked(&items), Some(&old));
+            assert_eq!(layer_ids(&next.cells[1]), drawn, "frame {n}");
+            assert_eq!(next.cells, scene(stocked(&items), None).cells, "frame {n}");
+            assert!(Arc::ptr_eq(&old.cells[0], &next.cells[0]), "frame {n}");
+            let shared = Arc::ptr_eq(&old.cells[1], &next.cells[1]);
+            assert_eq!(shared, n == 4, "frame {n}");
+            old = next;
+        }
     }
 
     #[test]
