@@ -65,15 +65,11 @@ impl<M: GameModel> App<M> {
         let region = self.region.unwrap_or_else(|| ctx.content_rect());
         let local = self.model.local_action(action);
         let mut place = side(region, panel == PanelKind::Character, 1.0);
-        if local
+        if self.game_layout.is_some()
             && let Place::Side { max, .. } = &mut place
-            && let Some(Component::List(list)) = &screen.root
         {
-            // Leave the map exposed beneath a read-only list. Allow for the heading,
-            // title and window margins, and cap the initial height for larger lists.
-            let row = ctx.global_style().spacing.interact_size.y
-                + ctx.global_style().spacing.item_spacing.y;
-            max.y = max.y.min(row * (list.rows.len() as f32 + 4.0));
+            max.x = max.x.min(40.0 * 8.0);
+            max.y = max.y.min(24.0 * 16.0);
         }
         let placement = Placement {
             class: Class::Side,
@@ -87,10 +83,12 @@ impl<M: GameModel> App<M> {
             closable: true,
             place: Some(place),
             movable: true,
-            width: placement
-                .first_width()
-                .map(|w| if local { w.min(320.0) } else { w }),
-            scrolls: false,
+            width: if self.game_layout.is_some() {
+                Some(place.room().x.min(region.width() * 0.46))
+            } else {
+                placement.first_width()
+            },
+            scrolls: self.game_layout.is_some(),
             ..self.window_spec(ctx, Some(&kind), &title)
         };
         let offered = self
@@ -100,19 +98,23 @@ impl<M: GameModel> App<M> {
             .find(|a| a.id == action && !local);
         let mut out = vec![];
         let mut full = false;
-        let shown = windows::show(ctx, spec, |ui| {
-            if let Some(a) = &offered {
-                full = ui.button(markup::plain(&a.name)).clicked();
-            }
-            // A sheet taller than the room scrolls rather than leaving it.
-            if let Some(root) = &screen.root {
-                let body = egui::ScrollArea::vertical()
-                    .id_salt(("body", action))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| self.component(ui, screen, root, &mut out));
-                windows::note_hidden(ui, &body);
-            }
-        });
+        let shown = if let Some(layout) = &self.game_layout {
+            windows::show(ctx, spec, |ui| (layout.panel)(ui, &mut self.model, panel))
+        } else {
+            windows::show(ctx, spec, |ui| {
+                if let Some(a) = &offered {
+                    full = ui.button(markup::plain(&a.name)).clicked();
+                }
+                // A sheet taller than the room scrolls rather than leaving it.
+                if let Some(root) = &screen.root {
+                    let body = egui::ScrollArea::vertical()
+                        .id_salt(("body", action))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| self.component(ui, screen, root, &mut out));
+                    windows::note_hidden(ui, &body);
+                }
+            })
+        };
         self.screens.passive = false;
         std::mem::swap(&mut self.screens.interaction, &mut focus);
         self.paint_icons();

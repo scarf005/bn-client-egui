@@ -316,6 +316,7 @@ impl<M: GameModel> App<M> {
             };
             ["map"]
                 .into_iter()
+                .chain(self.game_layout.as_ref().map(|_| "client_settings"))
                 .chain(PANELS.map(|(_, id)| id))
                 .find(bound)
         };
@@ -341,7 +342,9 @@ impl<M: GameModel> App<M> {
             })
             .collect();
         for id in opened {
-            if !self.toggle_panel(id) {
+            if id == "client_settings" {
+                self.client_settings = !self.client_settings;
+            } else if !self.toggle_panel(id) {
                 self.world_map = match self.world_map {
                     Some(_) => None,
                     None => Some(WorldMap {

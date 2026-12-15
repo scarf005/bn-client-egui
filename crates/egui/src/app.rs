@@ -97,7 +97,23 @@ fn menu_item(ui: &mut egui::Ui, text: &str) -> bool {
     button.clicked()
 }
 
+/// Optional game layout for clients that provide a fixed terminal sidebar.
+/// Map rendering, keys, overlays and window state still belong to App.
+pub struct GameLayout<M> {
+    pub width: fn(&egui::Context, f32) -> f32,
+    pub settings: fn(&mut egui::Ui, &M),
+    pub sidebar: fn(&mut egui::Ui, &M) -> SidebarClick,
+    pub panel: fn(&mut egui::Ui, &mut M, PanelKind),
+}
+
+pub enum SidebarClick {
+    None,
+    Actions,
+    Settings,
+}
+
 pub struct App<M: GameModel> {
+    game_layout: Option<GameLayout<M>>,
     pub model: M,
     cursor: Pos,
     /// Absolute square the map's right-click menu was opened on; its actions are about it while the view scrolls.
@@ -175,6 +191,7 @@ impl<M: GameModel> App<M> {
     pub fn new(model: M) -> Self {
         let cursor = model.player();
         Self {
+            game_layout: None,
             model,
             cursor,
             menu_cell: cursor,
@@ -215,6 +232,11 @@ impl<M: GameModel> App<M> {
             audio: Default::default(),
             scrolled_to: None,
         }
+    }
+
+    pub fn with_game_layout(mut self, layout: GameLayout<M>) -> Self {
+        self.game_layout = Some(layout);
+        self
     }
 
     /// The clicked map square in view coordinates while its command is in flight.
@@ -426,13 +448,50 @@ impl<M: GameModel> App<M> {
             self.marker = None;
         }
         self.keys(ui.ctx());
-        egui::Panel::top("bar").show(ui, |ui| self.bar(ui));
+        if self.game_layout.is_none() || interaction::game_hidden(self.model.screens()) {
+            egui::Panel::top("bar").show(ui, |ui| self.bar(ui));
+        }
         // Without a map the room is what the top bar leaves; with one, what the sidebar leaves.
         self.region = Some(ui.available_rect_before_wrap());
         if interaction::game_hidden(self.model.screens()) {
             // The title screen and a workspace are only themselves: no map, sidebar or log of the game.
             return self.windows(ui.ctx());
         }
+        if let Some(layout) = &self.game_layout {
+            let width = (layout.width)(ui.ctx(), ui.available_width());
+            let sidebar = egui::Panel::right("game-sidebar")
+                .resizable(false)
+                .exact_size(width)
+                .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+                .show(ui, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    inner.set_clip_rect(rect.intersect(ui.clip_rect()));
+                    let click = (layout.sidebar)(&mut inner, &self.model);
+                    ui.allocate_rect(rect, egui::Sense::hover());
+                    click
+                });
+            self.sidebar = Some((SidebarSide::Right, sidebar.response.rect));
+            match sidebar.inner {
+                SidebarClick::Settings => self.client_settings = !self.client_settings,
+                SidebarClick::Actions => self.palette = self.palette.is_none().then(String::new),
+                SidebarClick::None => (),
+            }
+        } else {
+            self.standard_sidebar(ui);
+            crate::toolbar::show(ui, &mut self.model);
+        }
+        self.region = Some(ui.available_rect_before_wrap());
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+            .show(ui, |ui| {
+                profiling::scope!("map");
+                self.map(ui)
+            });
+        self.windows(ui.ctx());
+    }
+
+    fn standard_sidebar(&mut self, ui: &mut egui::Ui) {
         let room = ui.available_width();
         let layout = self.model.sidebar_layout();
         let narrowest = SIDEBAR_WIDTH.0.min(room * SIDEBAR_MIN_SHARE);
@@ -469,15 +528,6 @@ impl<M: GameModel> App<M> {
             });
         self.sidebar = Some((side, sidebar.response.rect));
         label_resize_handle(ui.ctx(), &name, &tr("Resize sidebar"));
-        crate::toolbar::show(ui, &mut self.model);
-        self.region = Some(ui.available_rect_before_wrap());
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
-            .show(ui, |ui| {
-                profiling::scope!("map");
-                self.map(ui)
-            });
-        self.windows(ui.ctx());
     }
 
     /// The windows over the game, and over the title screen: the action palette, the client settings and the
@@ -509,7 +559,13 @@ impl<M: GameModel> App<M> {
             width: Some(420.0),
             ..self.window_spec(ctx, Some(&kind), &tr("Client settings"))
         };
-        let shown = windows::show(ctx, spec, |ui| self.display.controls(ui, take_focus));
+        let shown = windows::show(ctx, spec, |ui| {
+            if let Some(layout) = &self.game_layout {
+                (layout.settings)(ui, &self.model);
+                ui.separator();
+            }
+            self.display.controls(ui, take_focus);
+        });
         self.client_settings = !self.keep_window(ctx, Some(&kind), &shown);
     }
 

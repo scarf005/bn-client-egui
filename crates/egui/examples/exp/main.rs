@@ -1,6 +1,5 @@
 //! An independent protocol-v1 client. The server is an executable, never a linked library.
 mod model;
-use bn_client_egui::App;
 use clap::Parser;
 use eframe::egui;
 use std::path::PathBuf;
@@ -15,8 +14,6 @@ struct Options {
     bn_root: Option<PathBuf>,
     #[arg(long)]
     state: Option<PathBuf>,
-    #[arg(long)]
-    dark: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -29,8 +26,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
         Box::new(move |cc| {
-            model::configure(&cc.egui_ctx, args.bn_root.as_deref(), args.dark);
-            let app = App::new(model);
+            model::configure(&cc.egui_ctx, args.bn_root.as_deref());
+            let app = model::app(model);
             Ok(Box::new(match args.bn_root {
                 Some(path) => app.with_root(path),
                 None => app,

@@ -102,6 +102,7 @@ impl<M: GameModel> App<M> {
                 ctx.request_repaint();
                 if self.model.local_action(&id) {
                     match id.as_str() {
+                        "client_settings" => self.client_settings = !self.client_settings,
                         "zoom_in" => self.display.zoom_by(1),
                         "zoom_out" => self.display.zoom_by(-1),
                         _ => {

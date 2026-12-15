@@ -1,4 +1,10 @@
 //! The only place the example knows the server's wire format.
+#[path = "hud.rs"]
+mod hud;
+pub fn app(model: ExpGameModel) -> bn_client_egui::App<ExpGameModel> {
+    bn_client_egui::App::new(model).with_game_layout(hud::layout())
+}
+
 use bn_client_core::sidebar::{Line, Span};
 use bn_client_egui::{
     ActionEntry, Cell, GameModel, Layer, Pos, Rgb, fonts,
@@ -17,26 +23,12 @@ use std::{
     sync::{Arc, mpsc},
 };
 
-pub fn configure(ctx: &egui::Context, root: Option<&Path>, dark: bool) {
+pub fn configure(ctx: &egui::Context, root: Option<&Path>) {
     tokens::apply(ctx);
-    if !dark {
-        ctx.set_theme(egui::Theme::Light);
-        ctx.all_styles_mut(|s| {
-            let mut v = egui::Visuals::light();
-            v.disabled_alpha = 0.87;
-            v.weak_text_color = Some(egui::Color32::from_rgb(83, 100, 103));
-            v.window_shadow = egui::Shadow::NONE;
-            v.window_corner_radius = egui::CornerRadius::same(3);
-            v.window_fill = egui::Color32::from_rgb(252, 252, 250);
-            v.panel_fill = egui::Color32::from_rgb(244, 245, 242);
-            v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(225, 231, 229);
-            v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(200, 222, 219);
-            s.visuals = v;
-        });
-    }
-    fonts::install_bundled(ctx);
-    if let Some(root) = root {
-        fonts::install(ctx, root);
+    hud::configure(ctx, root);
+    match root {
+        Some(root) => fonts::install_terminal(ctx, root),
+        None => fonts::install_bundled(ctx),
     }
 }
 
@@ -49,7 +41,17 @@ struct Binding {
 }
 
 #[derive(Deserialize)]
+struct Readout {
+    label: String,
+    value: String,
+    state: String,
+}
+
+#[derive(Deserialize)]
 struct Frame {
+    readouts: BTreeMap<String, Readout>,
+    history: Vec<[String; 2]>,
+    bearings: Vec<[String; 3]>,
     session: String,
     actor: String,
     epoch: u64,
@@ -94,6 +96,7 @@ struct Item {
     id: String,
     name: String,
     worn: bool,
+    mass_g: u32,
 }
 
 struct Server {
@@ -166,23 +169,7 @@ impl Server {
         if reply["status"] != "Completed" {
             return Err(io::Error::other(reply.to_string()));
         }
-        let messages = reply["events"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice)
-            .iter()
-            .rev()
-            .take(24)
-            .rev()
-            .map(|e| {
-                format!(
-                    "{} s   {}   {}",
-                    e["at_s"],
-                    e["kind"].as_str().unwrap_or_default(),
-                    e["subject"].as_str().unwrap_or_default()
-                )
-            })
-            .collect();
-        Ok(Update::Scene(self.view()?, messages))
+        Ok(Update::Scene(self.view()?))
     }
 }
 
@@ -272,6 +259,19 @@ impl Scene {
             "controls",
             "log",
             "player",
+            "worn",
+            "carried",
+            "settings_key",
+            "settings_hint",
+            "sidebar_heading",
+            "narrow",
+            "minimap",
+            "compass",
+            "newest",
+            "limbs",
+            "mass",
+            "actions_key",
+            "actions_hint",
         ] {
             if !labels.contains_key(key) {
                 return Err(io::Error::other(format!("missing field {key}")));
@@ -453,7 +453,7 @@ impl Scene {
 }
 
 enum Update {
-    Scene(Arc<Scene>, Vec<String>),
+    Scene(Arc<Scene>),
     Rejected(String),
 }
 
@@ -495,7 +495,7 @@ impl ExpGameModel {
             return Err(io::Error::other(result.to_string()));
         }
         let scene = server.view()?;
-        let log = vec![scene.frame.labels["controls"].clone()];
+        let log = Vec::new();
         let (tx, requests) = mpsc::sync_channel::<(Value, Waker)>(1);
         let (events, rx) = mpsc::channel();
         std::thread::Builder::new()
@@ -562,11 +562,9 @@ impl GameModel for ExpGameModel {
         self.busy = false;
         match update {
             Ok(Update::Rejected(error)) => self.say(error),
-            Ok(Update::Scene(scene, messages)) => {
+            Ok(Update::Scene(scene)) => {
                 self.scene = scene;
-                for message in messages {
-                    self.say(message);
-                }
+                self.log.clear();
             }
             Err(e) => {
                 self.stopped = true;
@@ -668,7 +666,7 @@ impl GameModel for ExpGameModel {
             .map(|text| {
                 vec![Span {
                     text: text.clone(),
-                    color: Rgb(42, 95, 105),
+                    color: self.colors().resolve("light_gray").0,
                     gauge: None,
                 }]
             })

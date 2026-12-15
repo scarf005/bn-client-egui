@@ -9,8 +9,9 @@ JSON-RPC client. The public fork builds without the external server or game data
 Supply paths to an external `bn-server` built with desktop support and an orchard scenario.
 Omit `--bn-root` for ASCII. With a game root, the client searches for the external
 `UNDEAD_PEOPLE_BASE` tileset. The optional `--state` path saves and resumes a local session.
-An existing save takes priority over the scenario. The example starts in the light theme.
-Pass `--dark` for the upstream theme.
+An existing save takes priority over the scenario. Use a server that includes the
+`Desktop.readouts`, `history` and `bearings` fields. The client reads the game's palette and
+Terminus font when available. Its built-in fonts handle standalone ASCII and CJK text.
 
 ```sh
 cargo run --release --locked -p bn-client-egui --example exp -- \
@@ -20,8 +21,17 @@ cargo run --release --locked -p bn-client-egui --example exp -- \
 
 The orchard bindings use arrows or h/j/k/l for walking, i and @ to toggle the inventory and
 character sheet, . to wait, S to sleep for up to a day, and R to branch from the beginning.
-The sidebar transfers unworn items by stable ID. Both windows can remain open during movement.
-These actions come from the connected server. Full BN gameplay requires further engine work.
+Both windows can remain open during movement. Click an inventory or ground row to transfer
+an unworn item by stable ID. The orchard also offers d for inventory, g to pick up a single
+item, o or c for one adjacent door, E to eat and D to drink when the server offers them.
+
+The gameplay view follows BN's `labels` and `labels-narrow` layouts in `src/panels.cpp`.
+The right edge holds 44 or 32 columns of status, a scrolling message history, compass
+and a pixel map of the current viewport. It does not reserve a top bar or permanent
+item lists. Press } to change the width, toggle sections or reverse the message order
+for this session. Ctrl+P opens actions. The compass counts actors in the viewport.
+It has no overmap or visibility simulation. Missing states such as weather remain absent.
+The default JSON-RPC executable keeps its upstream layout.
 
 ## Data flow
 

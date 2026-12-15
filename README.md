@@ -1,7 +1,7 @@
 # bn-client-egui
 
 This fork also runs an external Rust simulation through the [exp example](crates/egui/examples/exp/README.md).
-The example uses the same map, panels, input and tileset renderer as the default client.
+The example uses the fork's egui map, window manager, input and tileset renderer with a BN-style gameplay sidebar.
 
 Prototype of a mouse-first, screen-reader-accessible desktop client for Cataclysm: Bright Nights, built on egui/eframe
 (AccessKit). The UI talks to a `GameModel` trait with two upstream implementations: `FakeModel` (in-memory, used by most tests)

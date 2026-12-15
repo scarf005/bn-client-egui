@@ -57,3 +57,20 @@ pub fn install(ctx: &egui::Context, root: &Path) -> bool {
     ctx.set_fonts(definitions(Some(bytes)));
     true
 }
+
+/// Keep the game's terminal face first for BN's 8 × 16 columns when it is
+/// installed. A standalone client still has the bundled Hangul and kana faces.
+pub fn install_terminal(ctx: &egui::Context, root: &Path) {
+    let mut fonts = definitions(std::fs::read(root.join("data/font/unifont.ttf")).ok());
+    if let Ok(bytes) = std::fs::read(root.join("data/font/Terminus.ttf")) {
+        fonts
+            .font_data
+            .insert("terminus".into(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, "terminus".into());
+    }
+    ctx.set_fonts(fonts);
+}

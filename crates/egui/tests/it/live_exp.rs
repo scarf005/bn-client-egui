@@ -24,7 +24,7 @@ fn open(tiles: bool) -> H {
 
 fn open_scenario(tiles: bool, scenario: &std::path::Path) -> H {
     let model = ExpGameModel::connect(&path("EXP_SERVER"), scenario, None).unwrap();
-    let app = App::new(model);
+    let app = model::app(model);
     let root = tiles.then(|| path("EXP_ROOT"));
     let app = match &root {
         Some(root) => app.with_root(root.clone()),
@@ -37,7 +37,12 @@ fn open_scenario(tiles: bool, scenario: &std::path::Path) -> H {
         .build_ui_state(
             move |ui, app: &mut App<ExpGameModel>| {
                 if !std::mem::replace(&mut setup, true) {
-                    model::configure(ui.ctx(), root.as_deref(), false);
+                    model::configure(ui.ctx(), root.as_deref());
+                    assert!(ui.ctx().global_style().visuals.dark_mode);
+                    assert_eq!(
+                        ui.ctx().global_style().visuals.panel_fill,
+                        egui::Color32::BLACK
+                    );
                 }
                 app.show(ui);
             },
@@ -303,4 +308,45 @@ fn a_saved_session_resumes_with_the_same_items_and_coordinates() {
     assert_eq!(restored.player() + restored.origin(), before);
     assert!(restored.ground().is_empty());
     assert!(restored.inventory_ids().iter().any(|i| i == "flashlight"));
+}
+
+#[test]
+#[ignore = "requires EXP_SERVER, EXP_SCENARIO and a Vulkan adapter"]
+fn sidebar_options_and_context_keys() {
+    let mut h = open(false);
+    let start = at(&h);
+    let first = h.state().map_squares().unwrap();
+    assert!(h.query_by_label("Drop Flashlight").is_none());
+    key(&mut h, "}");
+    window(&h, "Client settings");
+    h.get_by_label("Narrow sidebar").click();
+    settle(&mut h);
+    h.get_by_label("Newest message at the top").click();
+    settle(&mut h);
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert_eq!(at(&h), start);
+    assert!(h.state().map_squares().unwrap().center().x > first.center().x + 40.);
+    key(&mut h, "d");
+    window(&h, "Inventory");
+    let flashlight = h.state().model.inventory()[0].clone();
+    h.get_by_label(&format!("Drop {flashlight}")).click();
+    settle(&mut h);
+    key(&mut h, "g");
+    assert!(h.state().model.ground_ids().is_empty());
+    key(&mut h, "i");
+    key(&mut h, "D");
+    h.get_by_label("You drink 250 mL of water.");
+    key(&mut h, "E");
+    h.get_by_label("You eat from the food supply.");
+    for _ in 0..5 {
+        key(&mut h, "k");
+    }
+    key(&mut h, "o");
+    h.get_by_label("You open the door.");
+    key(&mut h, "c");
+    h.get_by_label("You close the door.");
+    key(&mut h, "R");
+    assert!(h.query_by_label("You close the door.").is_none());
+    assert_eq!(at(&h), start);
 }
