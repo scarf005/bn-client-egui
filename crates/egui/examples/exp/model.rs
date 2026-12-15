@@ -629,6 +629,19 @@ impl GameModel for ExpGameModel {
             .and_then(|b| b.action.clone())
             .is_some_and(|a| self.submit(a))
     }
+    fn aim(&mut self, _at: Pos, click: bool) -> bool {
+        // A click during a command is ignored here, so the map keeps marking the square already sent.
+        click && self.busy
+    }
+    fn travel(&mut self, at: Pos) {
+        if self.scene.index(at).is_none() {
+            return;
+        }
+        // The frame's origin is absolute and may be negative. The view shows its level only.
+        let Pos { x, y } = self.origin() + at;
+        let z = self.scene.frame.viewport.origin[2];
+        self.submit(json!({"kind":"Travel","target":[x, y, z]}));
+    }
     fn watched_panel(&self, panel: PanelKind) -> Option<&Screen> {
         Some(match panel {
             PanelKind::Inventory => &self.scene.pack,

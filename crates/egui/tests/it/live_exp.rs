@@ -455,3 +455,187 @@ fn cellar_arrivals_replay_on_the_correct_floor() {
     key(&mut h, "...........");
     assert_eq!(landing(&h), arrival);
 }
+
+/// One primary click on the view square `at`, without waiting for the server.
+fn click_square(h: &mut H, at: Pos) {
+    let map = h.state().map_squares().unwrap();
+    let cell = map.width() / h.state().model.size().x as f32;
+    let pos = map.min + egui::vec2(at.x as f32 + 0.5, at.y as f32 + 0.5) * cell;
+    h.hover_at(pos);
+    h.run_steps(2);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(1);
+    }
+}
+
+#[test]
+#[ignore = "requires EXP_SERVER, EXP_SCENARIO and a Vulkan adapter"]
+fn a_click_walks_to_the_square_and_rewind_returns() {
+    let mut h = open(false);
+    let start = at(&h);
+    let status = h.state().model.sidebar();
+    // Open gravel up the orchard path, off both axes of the start.
+    let target = Pos { x: 30, y: 20 };
+    assert!(start.x != target.x && start.y != target.y);
+    let view = target - h.state().model.origin();
+    let cell = h.state().model.cell(view);
+    assert_eq!(cell.glyph, ':');
+    assert!(!cell.layers.iter().any(|layer| layer.creature));
+    click_square(&mut h, view);
+    settle(&mut h);
+    assert_eq!(at(&h), target);
+    assert_ne!(h.state().model.sidebar(), status);
+    key(&mut h, "R");
+    assert_eq!(at(&h), start);
+    assert_eq!(h.state().model.sidebar(), status);
+}
+
+/// A stand-in server that records what the client sends, rejects the first action and accepts the rest.
+/// While the file `hold` exists, an action waits for a line from the pipe `gate`.
+#[cfg(unix)]
+const RECORDER: &str = r#"#!/bin/sh
+dir=${0%/*}
+mkfifo "$dir/gate"
+frame=before
+refused=
+while IFS= read -r line; do
+    case $line in
+    *'"op":"Hello"'*) echo '{"version":1}' ;;
+    *'"op":"Query"'*) echo '{"state":{}}' ;;
+    *'"op":"Desktop"'*) cat "$dir/$frame" ;;
+    *)
+        printf '%s\n' "$line" >> "$dir/sent"
+        if [ -e "$dir/hold" ]; then read -r _ < "$dir/gate"; fi
+        if [ -z "$refused" ]; then
+            refused=1
+            echo '{"status":"Rejected","detail":"No way through."}'
+        else
+            frame=after
+            echo '{"status":"Completed"}'
+        fi
+        ;;
+    esac
+done
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_map_click_sends_one_absolute_travel_target() {
+    use serde_json::{Value, json};
+    use std::os::unix::fs::PermissionsExt;
+
+    const SIZE: Pos = Pos { x: 9, y: 7 };
+    let labels = [
+        "inventory",
+        "character",
+        "take",
+        "drop",
+        "ground",
+        "log",
+        "player",
+        "worn",
+        "carried",
+        "sidebar_heading",
+        "narrow",
+        "minimap",
+        "compass",
+        "newest",
+        "limbs",
+        "mass",
+    ]
+    .map(|key| (key.to_owned(), json!(key)));
+    let labels = Value::Object(labels.into_iter().collect());
+    let step = json!({"kind":"Move","delta":[1,0,0]});
+    let frame = |revision: u64, origin: [i32; 3]| {
+        let [x, y, z] = origin;
+        let frame = json!({"frame":{
+            "session":"click","actor":"player","epoch":3,"revision":revision,
+            "position":[x + SIZE.x / 2, y + SIZE.y / 2, z],
+            "viewport":{"origin":origin,"rows":vec![".".repeat(SIZE.x as usize); SIZE.y as usize],
+                "palette":{".":"t_grass"},"actors":[],"inventory":null},
+            "bindings":[{"id":"RIGHT","name":"East","keys":["l"],"action":step}],
+            "readouts":{},"history":[],"bearings":[],"status":[],"character":[],"carried":[],
+            "terrain_below":{},"labels":labels
+        }});
+        format!("{frame}\n")
+    };
+    let dir = crate::common::scratch("exp-click");
+    // The first view straddles x = 0, the second lies elsewhere, both below ground.
+    std::fs::write(dir.join("before"), frame(7, [-5, 120, -2])).unwrap();
+    std::fs::write(dir.join("after"), frame(8, [-9, 117, -2])).unwrap();
+    let server = dir.join("server");
+    std::fs::write(&server, RECORDER).unwrap();
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let model = ExpGameModel::connect(&server, &dir.join("unused"), None).unwrap();
+    let mut h: H = Harness::builder()
+        .with_size(egui::vec2(1440., 960.))
+        .build_ui_state(
+            |ui, app: &mut App<ExpGameModel>| app.show(ui),
+            model::app(model),
+        );
+    h.run_steps(4);
+
+    let click = |h: &mut H, at: Pos| {
+        click_square(h, at);
+        settle(h);
+    };
+    let last = SIZE - Pos { x: 1, y: 1 };
+    let start = at(&h);
+    click(&mut h, last);
+    // A refusal is shown, leaves the view alone and does not stop the next click.
+    h.get_by_label("No way through.");
+    assert_eq!(at(&h), start);
+    click(&mut h, Pos { x: 0, y: 0 });
+    assert!(h.query_by_label("No way through.").is_none());
+    assert_eq!(h.state().model.origin(), Pos { x: -9, y: 117 });
+    click(&mut h, last);
+
+    // Squares outside the view send nothing.
+    let model = &mut h.state_mut().model;
+    model.travel(Pos { x: -1, y: 0 });
+    model.travel(SIZE);
+    assert!(!model.busy());
+
+    // While a command runs, another click neither sends nor moves the marker, and keys wait.
+    let sent_to = Pos { x: 1, y: 2 };
+    std::fs::write(dir.join("hold"), "").unwrap();
+    click_square(&mut h, sent_to);
+    assert!(h.state().model.busy());
+    let first = h.state().marker();
+    click_square(&mut h, Pos { x: 6, y: 2 });
+    let second = h.state().marker();
+    assert!(h.state_mut().model.press("l"));
+    // Release the server before judging the markers, so a failure leaves no blocked process.
+    std::fs::write(dir.join("gate"), "\n").unwrap();
+    std::fs::remove_file(dir.join("hold")).unwrap();
+    settle(&mut h);
+    assert_eq!([first, second], [Some(sent_to); 2]);
+    assert_eq!(h.state().marker(), None);
+
+    let sent: Vec<Value> = std::fs::read_to_string(dir.join("sent"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let travel = |target: [i32; 3]| json!({"kind":"Travel","target":target});
+    let actions: Vec<_> = sent.iter().map(|r| r["action"].clone()).collect();
+    assert_eq!(
+        actions,
+        [
+            travel([3, 126, -2]),
+            travel([-5, 120, -2]),
+            travel([-1, 123, -2]),
+            travel([-8, 119, -2]),
+            step,
+        ]
+    );
+    let revisions: Vec<_> = sent.iter().map(|r| r["expect_revision"].clone()).collect();
+    assert_eq!(revisions, [7, 7, 8, 8, 8]);
+    assert!(sent.iter().all(|r| r["op"] == "Submit" && r["epoch"] == 3));
+}
