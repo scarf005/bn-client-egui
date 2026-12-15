@@ -43,6 +43,7 @@ mod live_world_map;
 mod live_zoom;
 mod painted_sprites;
 mod perf;
+mod perf_items;
 mod perf_live;
 mod setup;
 mod split_layout;

@@ -429,6 +429,13 @@ impl GameModel for EngineModel {
         ids(&self.inventory_items)
     }
 
+    fn item_ids(&self, list: protocol::ItemListId, rows: std::ops::Range<usize>) -> Vec<String> {
+        match list {
+            protocol::ItemListId::Ground => ids(&self.ground_items[rows]),
+            protocol::ItemListId::Inventory => ids(&self.inventory_items[rows]),
+        }
+    }
+
     fn pick_up(&mut self, item_id: &str) {
         if let (false, Some((item_id, count))) = (self.busy, row_of(&self.ground_items, item_id)) {
             self.submit(Operation::Pickup { item_id, count });

@@ -22,6 +22,8 @@ const PANEL_GAP: f32 = 8.0;
 
 /// The side of the square an item's sprite or glyph is drawn in beside its row.
 const ICON: f32 = 24.0;
+/// Short lists keep variable-height, wrapped rows and a complete accessibility tree.
+const WRAPPED_ROWS: usize = 128;
 /// The least height an item list keeps, whatever room the window has left.
 const MIN_LIST: f32 = 4.0 * ICON;
 
@@ -160,24 +162,10 @@ impl<M: GameModel> App<M> {
         for list in self.model.item_lists() {
             let column = list.id;
             let (title, verb) = (list.label.shown(), list.verb.shown());
-            let (items, cells, ids) = match column {
-                ItemListId::Ground => (
-                    self.model.ground(),
-                    self.model.ground_cells(),
-                    self.model.ground_ids(),
-                ),
-                ItemListId::Inventory => (
-                    self.model.inventory(),
-                    self.model.inventory_cells(),
-                    self.model.inventory_ids(),
-                ),
+            let count = match column {
+                ItemListId::Ground => self.model.ground().len(),
+                ItemListId::Inventory => self.model.inventory().len(),
             };
-            let rows = items
-                .iter()
-                .zip(ids)
-                .enumerate()
-                .map(|(i, (name, id))| (name, self.rich(ui, name), cells.get(i), id))
-                .collect::<Vec<_>>();
             // The heading is part of the drop zone, so dropping on it works too.
             // Only a drag in progress gives the zone a fill; idle zones are bare.
             let (_, dropped) = ui
@@ -195,84 +183,118 @@ impl<M: GameModel> App<M> {
                             ItemListId::Ground => room * 0.4,
                             ItemListId::Inventory => room,
                         };
-                        // The tops of last frame's rows and its scroll offset, so the area ends between two
-                        // rows below the first one in view.
-                        let key = egui::Id::new(("item_list_tops", &title));
-                        let (tops, total, offset): (Vec<f32>, f32, f32) =
-                            ui.data(|d| d.get_temp(key)).unwrap_or_default();
-                        let output = egui::ScrollArea::vertical()
-                            .id_salt(&title)
-                            .max_height(whole_rows_height(&tops, total, offset, room))
+                        let area = egui::ScrollArea::vertical()
+                            .id_salt(("items", column == ItemListId::Ground))
                             .min_scrolled_height(0.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                let top = ui.next_widget_position().y;
-                                let mut tops = Vec::new();
-                                for (name, label, cell, item_id) in rows {
+                            .auto_shrink([false, true]);
+                        let fixed = count > WRAPPED_ROWS;
+                        let mut draw = |ui: &mut egui::Ui, rows: std::ops::Range<usize>| {
+                            let ids = self.model.item_ids(column, rows.clone());
+                            let (items, cells) = match column {
+                                ItemListId::Ground => {
+                                    (self.model.ground(), self.model.ground_cells())
+                                }
+                                ItemListId::Inventory => {
+                                    (self.model.inventory(), self.model.inventory_cells())
+                                }
+                            };
+                            let button_w = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    verb.clone(),
+                                    egui::TextStyle::Button.resolve(ui.style()),
+                                    egui::Color32::WHITE,
+                                )
+                                .size()
+                                .x
+                                + 2.0 * ui.spacing().button_padding.x
+                                + ui.spacing().item_spacing.x;
+                            let top = ui.next_widget_position().y;
+                            let mut tops = Vec::new();
+                            for (i, item_id) in rows.zip(ids) {
+                                if !fixed {
                                     tops.push(ui.next_widget_position().y - top);
-                                    ui.horizontal(|ui| {
-                                        if let Some(cell) = cell {
-                                            icon(ui, &mut self.display, cell, season.as_deref());
-                                        }
-                                        // The name is cut before it would push the button out of the panel.
-                                        let button_w = ui
-                                            .painter()
-                                            .layout_no_wrap(
-                                                verb.clone(),
-                                                egui::TextStyle::Button.resolve(ui.style()),
-                                                egui::Color32::WHITE,
-                                            )
-                                            .size()
-                                            .x
-                                            + 2.0 * ui.spacing().button_padding.x
-                                            + ui.spacing().item_spacing.x;
-                                        let grip = ui
-                                            .scope(|ui| {
-                                                ui.set_max_width(
-                                                    (ui.available_width() - button_w).max(0.0),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(label)
-                                                        .wrap()
-                                                        .sense(egui::Sense::DRAG),
-                                                )
+                                }
+                                let name = &items[i];
+                                let label = self.rich(ui, name);
+                                ui.horizontal(|ui| {
+                                    if fixed {
+                                        ui.set_height(item_height(ui));
+                                    }
+                                    if let Some(cell) = cells.get(i) {
+                                        icon(ui, &mut self.display, cell, season.as_deref());
+                                    }
+                                    let grip = ui
+                                        .scope(|ui| {
+                                            ui.set_max_width(
+                                                (ui.available_width() - button_w).max(0.0),
+                                            );
+                                            let label =
+                                                egui::Label::new(label).sense(egui::Sense::DRAG);
+                                            ui.add(if fixed {
+                                                label.truncate()
+                                            } else {
+                                                label.wrap()
                                             })
-                                            .inner;
+                                        })
+                                        .inner;
+                                    if grip.drag_started() {
                                         grip.dnd_set_drag_payload(Dragged {
                                             from: column,
                                             item_id: item_id.clone(),
                                         });
-                                        let button = ui.button(&verb);
-                                        ui.ctx().accesskit_node_builder(button.id, |b| {
-                                            b.set_label(format!("{verb} {}", markup::plain(name)))
-                                        });
-                                        if button.clicked() {
-                                            moved = Some(Dragged {
-                                                from: column,
-                                                item_id,
-                                            });
-                                        }
-                                        // Tabbing to a row below the fold brings it into view.
-                                        if button.gained_focus() {
-                                            button.scroll_to_me(None);
-                                        }
+                                    }
+                                    let button = ui.button(&verb);
+                                    ui.ctx().accesskit_node_builder(button.id, |b| {
+                                        b.set_label(format!("{verb} {}", markup::plain(name)))
                                     });
-                                }
-                                tops
+                                    if button.clicked() {
+                                        moved = Some(Dragged {
+                                            from: column,
+                                            item_id,
+                                        });
+                                    }
+                                    if button.gained_focus() {
+                                        button.scroll_to_me(None);
+                                    }
+                                });
+                            }
+                            tops
+                        };
+                        if fixed {
+                            let height = item_height(ui);
+                            let spacing = ui.spacing().item_spacing.y;
+                            let stride = height + spacing;
+                            let visible = ((room + spacing) / stride).floor().max(1.0);
+                            area.max_height((visible * stride - spacing).min(room))
+                                .show_rows(ui, height, count, draw);
+                        } else {
+                            // Short rows can wrap. Use their measured tops to snap between whole rows.
+                            let key = ui
+                                .id()
+                                .with(("item_list_tops", column == ItemListId::Ground));
+                            let (tops, total, offset): (Vec<f32>, f32, f32) =
+                                ui.data(|d| d.get_temp(key)).unwrap_or_default();
+                            let output = area
+                                .max_height(whole_rows_height(&tops, total, offset, room))
+                                .show(ui, |ui| draw(ui, 0..count));
+                            let mut state = output.state;
+                            let settled =
+                                state.offset.y == offset && !ui.input(|i| i.pointer.any_down());
+                            if let Some(top) =
+                                snapped(&output.inner, state.offset.y).filter(|_| settled)
+                            {
+                                state.offset.y = top;
+                                state.store(ui.ctx(), output.id);
+                                ui.ctx().request_repaint();
+                            }
+                            ui.data_mut(|d| {
+                                d.insert_temp(
+                                    key,
+                                    (output.inner, output.content_size.y, state.offset.y),
+                                )
                             });
-                        // Once the scrolling stops, the view starts at the top of a row, as a native list
-                        // always does, so no row shows in part.
-                        let mut state = output.state;
-                        let settled =
-                            state.offset.y == offset && !ui.input(|i| i.pointer.any_down());
-                        let snap = snapped(&output.inner, state.offset.y).filter(|_| settled);
-                        if let Some(top) = snap {
-                            state.offset.y = top;
-                            state.store(ui.ctx(), output.id);
-                            ui.ctx().request_repaint();
                         }
-                        let total = output.content_size.y;
-                        ui.data_mut(|d| d.insert_temp(key, (output.inner, total, state.offset.y)));
                     })
                 })
                 .inner;
@@ -351,6 +373,12 @@ fn named<R>(ui: &mut egui::Ui, label: Option<&str>, add: impl FnOnce(&mut egui::
         });
     }
     shown.inner
+}
+
+fn item_height(ui: &egui::Ui) -> f32 {
+    ICON.max(ui.spacing().interact_size.y)
+        .max(ui.text_style_height(&egui::TextStyle::Body))
+        .max(ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y)
 }
 
 /// The cell as its sprite when the tileset has one, else as its glyph, in a square of `ICON`.

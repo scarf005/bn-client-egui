@@ -573,6 +573,19 @@ pub trait GameModel {
     fn ground_ids(&self) -> Vec<String>;
     /// The same for the rows of `inventory`.
     fn inventory_ids(&self) -> Vec<String>;
+    /// IDs for the requested rows, in list order. Models with large inventories should
+    /// override this to avoid cloning the whole list on every frame.
+    fn item_ids(
+        &self,
+        list: crate::protocol::ItemListId,
+        rows: std::ops::Range<usize>,
+    ) -> Vec<String> {
+        let all = match list {
+            crate::protocol::ItemListId::Ground => self.ground_ids(),
+            crate::protocol::ItemListId::Inventory => self.inventory_ids(),
+        };
+        all.into_iter().skip(rows.start).take(rows.len()).collect()
+    }
     fn pick_up(&mut self, item_id: &str);
     fn drop_item(&mut self, item_id: &str);
     /// Client-side lines: command results and errors.
@@ -797,6 +810,17 @@ impl GameModel for FakeModel {
 
     fn inventory_ids(&self) -> Vec<String> {
         self.inventory.clone()
+    }
+
+    fn item_ids(
+        &self,
+        list: crate::protocol::ItemListId,
+        rows: std::ops::Range<usize>,
+    ) -> Vec<String> {
+        match list {
+            crate::protocol::ItemListId::Ground => self.ground[rows].to_vec(),
+            crate::protocol::ItemListId::Inventory => self.inventory[rows].to_vec(),
+        }
     }
 
     fn pick_up(&mut self, item_id: &str) {
