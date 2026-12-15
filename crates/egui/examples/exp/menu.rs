@@ -1,10 +1,13 @@
 //! The main menu. A descriptor supplies every word and entry; picking an entry starts its server on a
 //! worker thread and the game then takes over the same window.
+#[path = "maps.rs"]
+mod maps;
 use crate::model::ExpGameModel;
 use bn_client_egui::{App, colors::ColorMap, kit::tokens};
 use eframe::egui::{
     self, Align2, Color32 as Color, Event, FontId, Key, Rect, Sense, Ui, ViewportCommand, vec2,
 };
+pub use maps::Tools;
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
@@ -28,6 +31,7 @@ pub struct Descriptor {
     title: String,
     subtitle: String,
     entries: Vec<Entry>,
+    maps: Option<maps::Words>,
     quit: String,
     help: String,
 }
@@ -65,6 +69,8 @@ pub struct Setup {
     pub descriptor: Descriptor,
     pub server: PathBuf,
     pub bn_root: Option<PathBuf>,
+    /// For the `maps` of the descriptor. The picker needs both.
+    pub tools: Option<Tools>,
 }
 
 /// The entry whose server is starting.
@@ -75,7 +81,8 @@ struct Starting {
 
 pub struct Menu {
     setup: Setup,
-    /// An entry, or the row after them, which quits.
+    maps: Option<maps::Picker>,
+    /// An entry, the map picker if there is one, or the last row, which quits.
     selected: usize,
     /// The selection moved by keyboard, so its row takes the focus and scrolls into view.
     moved: bool,
@@ -84,24 +91,98 @@ pub struct Menu {
     game: Option<App<ExpGameModel>>,
 }
 
+/// The error, with the first of the paths that does not exist if that may be its cause.
+fn explain(error: &io::Error, paths: &[&Path]) -> String {
+    let missing = paths
+        .iter()
+        .find(|path| error.kind() == io::ErrorKind::NotFound && !path.exists());
+    match missing {
+        Some(path) => format!("{}: {error}", path.display()),
+        None => error.to_string(),
+    }
+}
+
 /// Blocks until the server shows its first view. A failed server has exited by the time this returns,
 /// so a retry never shares a save with it.
 fn connect(server: &Path, entry: &Entry) -> Result<ExpGameModel, String> {
-    ExpGameModel::connect(server, &entry.scenario, entry.state.as_deref()).map_err(|e| {
-        let missing = [server, &entry.scenario]
-            .into_iter()
-            .find(|path| e.kind() == io::ErrorKind::NotFound && !path.exists());
-        match missing {
-            Some(path) => format!("{}: {e}", path.display()),
-            None => e.to_string(),
-        }
-    })
+    ExpGameModel::connect(server, &entry.scenario, entry.state.as_deref())
+        .map_err(|e| explain(&e, &[server, &entry.scenario]))
+}
+
+/// Takes the presses of these keys before any widget sees them. A held key repeats only as an arrow.
+fn take_keys(ctx: &egui::Context, wanted: &[Key]) -> Vec<Key> {
+    let mut keys = Vec::new();
+    ctx.input_mut(|i| {
+        i.events.retain(|event| match event {
+            Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } if modifiers.is_none() && wanted.contains(key) => {
+                if !repeat || matches!(key, Key::ArrowUp | Key::ArrowDown) {
+                    keys.push(*key);
+                }
+                false
+            }
+            _ => true,
+        });
+    });
+    keys
+}
+
+/// The column of a page, the gap between its parts and whether the window is short. Below 24 lines the
+/// margin and the gap shrink, leaving the room to the list.
+fn page(screen: Rect) -> (Rect, f32, bool) {
+    let compact = screen.height() < 24. * LINE;
+    let (margin, gap) = match compact {
+        true => (COL, COL / 2.),
+        false => (3. * COL, LINE),
+    };
+    let room = screen.shrink(margin);
+    let width = room.width().min(WIDTH);
+    let column = Rect::from_min_size(
+        egui::pos2(room.center().x - width / 2., room.top()),
+        vec2(width, room.height()),
+    );
+    (column, gap, compact)
+}
+
+fn spinner(ui: &Ui) -> &'static str {
+    ui.ctx().request_repaint_after(Duration::from_millis(125));
+    ["|", "/", "-", "\\"][(ui.input(|i| i.time) * 8.) as usize % 4]
+}
+
+struct Notice<'a> {
+    error: &'a str,
+    /// A longer error scrolls.
+    height: f32,
+}
+
+fn notice(ui: &mut Ui, notice: Notice) {
+    let color = tokens::readable(palette(ui).index(9), ui.visuals().panel_fill);
+    egui::ScrollArea::vertical()
+        .id_salt("exp-menu-error")
+        .max_height(notice.height)
+        .min_scrolled_height(0.)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let text = egui::RichText::new(notice.error).font(MONO);
+            let label = ui.add(egui::Label::new(text.color(color)).wrap());
+            ui.ctx().accesskit_node_builder(label.id, |b| {
+                b.set_live(egui::accesskit::Live::Assertive);
+            });
+        });
 }
 
 impl Menu {
-    pub fn new(setup: Setup) -> Self {
+    pub fn new(mut setup: Setup) -> Self {
+        let maps = setup.descriptor.maps.take().zip(setup.tools.take());
+        let maps = maps.map(|(words, tools)| maps::Picker::new(words, tools));
         Self {
             setup,
+            maps,
             selected: 0,
             moved: true,
             starting: None,
@@ -110,19 +191,38 @@ impl Menu {
         }
     }
 
+    /// The last row.
+    fn quit(&self) -> usize {
+        self.setup.descriptor.entries.len() + usize::from(self.maps.is_some())
+    }
+
+    /// The row whose worker runs. A worker that the map picker cancelled still counts until it ends.
+    fn working(&self) -> Option<usize> {
+        let maps = self.maps.as_ref().filter(|maps| maps.busy());
+        let index = self.starting.as_ref().map(|s| s.index);
+        index.or(maps.map(|_| self.setup.descriptor.entries.len()))
+    }
+
     fn fail(&mut self, index: usize, error: &str) {
         let label = &self.setup.descriptor.entries[index].label;
         self.error = Some(format!("{label}: {error}"));
     }
 
     fn activate(&mut self, index: usize, ctx: &egui::Context) {
-        let Some(entry) = self.setup.descriptor.entries.get(index) else {
+        if index == self.quit() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
-        };
-        if self.starting.is_some() {
+        }
+        if self.working().is_some() {
             return;
         }
+        let Some(entry) = self.setup.descriptor.entries.get(index) else {
+            if let Some(maps) = &mut self.maps {
+                self.error = None;
+                maps.enter(ctx);
+            }
+            return;
+        };
         self.error = None;
         let (entry, server, wake) = (entry.clone(), self.setup.server.clone(), ctx.clone());
         let (tx, result) = mpsc::channel();
@@ -141,6 +241,9 @@ impl Menu {
 
     /// Takes the result of a start, if it is there.
     fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(model) = self.maps.as_mut().and_then(|maps| maps.poll(ctx)) {
+            self.play(model, ctx);
+        }
         let Some(Starting { index, result }) = &self.starting else {
             return;
         };
@@ -151,40 +254,34 @@ impl Menu {
         };
         self.starting = None;
         match result {
-            Ok(model) => {
-                ctx.memory_mut(|m| {
-                    if let Some(id) = m.focused() {
-                        m.surrender_focus(id);
-                    }
-                });
-                self.game = Some(crate::game(model, self.setup.bn_root.as_deref()));
-            }
+            Ok(model) => self.play(model, ctx),
             Err(error) => self.fail(index, &error),
         }
     }
 
-    /// Takes the menu's keys before any widget sees them. A held key moves but never activates again.
-    fn keys(&mut self, ctx: &egui::Context) {
-        let mut keys = Vec::new();
-        ctx.input_mut(|i| {
-            i.events.retain(|event| match event {
-                Event::Key {
-                    key: key @ (Key::ArrowUp | Key::ArrowDown | Key::Enter | Key::Space | Key::Escape),
-                    pressed: true,
-                    repeat,
-                    modifiers,
-                    ..
-                } if modifiers.is_none() => {
-                    if !repeat || matches!(key, Key::ArrowUp | Key::ArrowDown) {
-                        keys.push(*key);
-                    }
-                    false
-                }
-                _ => true,
-            });
+    fn play(&mut self, model: ExpGameModel, ctx: &egui::Context) {
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
         });
-        let quit = self.setup.descriptor.entries.len();
-        for key in keys {
+        self.game = Some(crate::game(model, self.setup.bn_root.as_deref()));
+    }
+
+    fn keys(&mut self, ctx: &egui::Context) {
+        let wanted = [
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::Enter,
+            Key::Space,
+            Key::Escape,
+        ];
+        let quit = self.quit();
+        for key in take_keys(ctx, &wanted) {
+            // Keys after the one that opened the map picker are not for this page.
+            if self.maps.as_ref().is_some_and(|maps| maps.open) {
+                break;
+            }
             match key {
                 Key::ArrowUp => self.selected = self.selected.checked_sub(1).unwrap_or(quit),
                 Key::ArrowDown => self.selected = (self.selected + 1) % (quit + 1),
@@ -197,9 +294,10 @@ impl Menu {
 
     fn row_text(&self, index: usize) -> (&str, &str) {
         let menu = &self.setup.descriptor;
-        match menu.entries.get(index) {
-            Some(entry) => (&entry.label, &entry.detail),
-            None => (&menu.quit, ""),
+        match (menu.entries.get(index), &self.maps) {
+            (Some(entry), _) => (&entry.label, &entry.detail),
+            (None, Some(maps)) if index < self.quit() => (&maps.words.label, &maps.words.detail),
+            _ => (&menu.quit, ""),
         }
     }
 
@@ -225,6 +323,7 @@ impl Menu {
         let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));
         let id = match self.setup.descriptor.entries.get(index) {
             Some(entry) => egui::Id::new(("exp-menu-entry", &entry.id)),
+            None if index < self.quit() => egui::Id::new("exp-menu-maps"),
             None => egui::Id::new("exp-menu-quit"),
         };
         let response = ui
@@ -255,8 +354,8 @@ impl Menu {
             ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
         }
 
-        let starting = self.starting.as_ref().map(|s| s.index);
-        let enabled = starting.is_none() || index == self.setup.descriptor.entries.len();
+        let starting = self.working();
+        let enabled = starting.is_none() || index == self.quit();
         let ground = match selected {
             true => ui.visuals().selection.bg_fill,
             false => ui.visuals().panel_fill,
@@ -267,8 +366,7 @@ impl Menu {
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         painter.rect_filled(rect, 0., ground);
         let marker = if starting == Some(index) {
-            ui.ctx().request_repaint_after(Duration::from_millis(125));
-            ["|", "/", "-", "\\"][(ui.input(|i| i.time) * 8.) as usize % 4]
+            spinner(ui)
         } else if selected {
             "»"
         } else {
@@ -300,14 +398,9 @@ impl Menu {
         let ground = ui.visuals().panel_fill;
         let screen = ui.max_rect();
         ui.painter().rect_filled(screen, 0., ground);
-        // Below 24 lines the title is an ordinary line and the gaps shrink, leaving the room to the list.
-        let compact = screen.height() < 24. * LINE;
-        let (margin, gap, title_size) = match compact {
-            true => (COL, COL / 2., LINE),
-            false => (3. * COL, LINE, 2. * LINE),
-        };
-        let room = screen.shrink(margin);
-        let width = room.width().min(WIDTH);
+        let (column, gap, compact) = page(screen);
+        let title_size = if compact { LINE } else { 2. * LINE };
+        let width = column.width();
         let menu = &self.setup.descriptor;
         let palette = palette(ui);
         let ink = |color: u8| tokens::readable(palette.index(color), ground);
@@ -327,13 +420,9 @@ impl Menu {
         });
         let around = title.size().y + subtitle.size().y + help.size().y + error_height + 2. * gap;
         // The frame around the list is one pixel wide on each side.
-        let list_room = (room.height() - around - 2.).max(4. * LINE);
-        let rows = menu.entries.len() + 1;
+        let list_room = (column.height() - around - 2.).max(4. * LINE);
+        let rows = self.quit() + 1;
 
-        let column = Rect::from_min_size(
-            egui::pos2(room.center().x - width / 2., room.top()),
-            vec2(width, room.height()),
-        );
         ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             let natural: f32 = (0..rows).map(|i| self.lay_row(ui, i).1).sum();
@@ -359,18 +448,8 @@ impl Menu {
                 });
             ui.add_space(gap);
             if let Some(error) = &self.error {
-                egui::ScrollArea::vertical()
-                    .id_salt("exp-menu-error")
-                    .max_height(error_height - gap)
-                    .min_scrolled_height(0.)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        let text = egui::RichText::new(error).font(MONO);
-                        let label = ui.add(egui::Label::new(text.color(ink(9))).wrap());
-                        ui.ctx().accesskit_node_builder(label.id, |b| {
-                            b.set_live(egui::accesskit::Live::Assertive);
-                        });
-                    });
+                let height = error_height - gap;
+                notice(ui, Notice { error, height });
                 ui.add_space(gap);
             }
             ui.add(egui::Label::new(help).selectable(false));
@@ -390,9 +469,17 @@ fn palette(ui: &Ui) -> ColorMap {
 impl eframe::App for Menu {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.poll(ui.ctx());
-        match &mut self.game {
-            Some(game) => game.ui(ui, frame),
-            None => self.show(ui),
+        if let Some(game) = &mut self.game {
+            game.ui(ui, frame);
+        } else if let Some(maps) = self.maps.as_mut().filter(|maps| maps.open) {
+            maps.show(ui);
+            if !maps.open {
+                // The row takes the focus back.
+                self.moved = true;
+                ui.ctx().request_repaint();
+            }
+        } else {
+            self.show(ui);
         }
     }
 }
@@ -405,9 +492,9 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    type H = Harness<'static, Menu>;
+    pub(super) type H = Harness<'static, Menu>;
 
-    fn descriptor(ids: &[&str]) -> Vec<u8> {
+    pub(super) fn descriptor(ids: &[&str]) -> Vec<u8> {
         let entries: Vec<_> = ids
             .iter()
             .map(|id| {
@@ -425,10 +512,11 @@ mod tests {
             descriptor: Descriptor::parse(&descriptor(&["one", "two", "three"])).unwrap(),
             server: server.into(),
             bn_root: None,
+            tools: None,
         })
     }
 
-    fn open(menu: Menu, size: [f32; 2]) -> H {
+    pub(super) fn open(menu: Menu, size: [f32; 2]) -> H {
         let mut configured = false;
         let mut h = Harness::builder().with_size(size).build_ui_state(
             move |ui, menu: &mut Menu| {
@@ -444,7 +532,7 @@ mod tests {
     }
 
     /// One key press in one frame, so the output of that frame can be read.
-    fn press(h: &mut H, key: Key) -> bool {
+    pub(super) fn press(h: &mut H, key: Key) -> bool {
         h.key_down(key);
         h.step();
         let closed = h.output().viewport_output[&egui::ViewportId::ROOT]
@@ -469,10 +557,10 @@ mod tests {
     }
 
     /// A new directory for each call, removed with its contents also when the test fails.
-    struct Scratch(PathBuf);
+    pub(super) struct Scratch(pub(super) PathBuf);
 
     impl Scratch {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             static CALLS: AtomicU32 = AtomicU32::new(0);
             let call = CALLS.fetch_add(1, Ordering::Relaxed);
             let name = format!("exp-menu-{}-{call}", std::process::id());

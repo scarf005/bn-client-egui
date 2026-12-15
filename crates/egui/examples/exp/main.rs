@@ -18,6 +18,12 @@ struct Options {
     /// Open the main menu this JSON file describes. Its entries replace --scenario and --state.
     #[arg(long, conflicts_with = "state")]
     menu: Option<PathBuf>,
+    /// The bn-mapgen executable behind the map picker of the menu.
+    #[arg(long, requires_all = ["menu", "map_root"])]
+    mapgen: Option<PathBuf>,
+    /// The BN checkout that --mapgen reads.
+    #[arg(long, requires = "mapgen")]
+    map_root: Option<PathBuf>,
 }
 
 enum Start {
@@ -39,6 +45,14 @@ fn game(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Options::parse();
+    let tools = args
+        .mapgen
+        .zip(args.map_root)
+        .map(|(mapgen, root)| menu::Tools {
+            mapgen,
+            root,
+            server: args.server.clone(),
+        });
     let start = match &args.menu {
         Some(path) => Start::Menu(menu::Descriptor::load(path)?),
         None => Start::Game(Box::new(model::ExpGameModel::connect(
@@ -61,6 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     descriptor,
                     server: args.server,
                     bn_root: args.bn_root,
+                    tools,
                 })),
             })
         }),

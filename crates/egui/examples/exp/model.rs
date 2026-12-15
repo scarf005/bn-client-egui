@@ -573,11 +573,29 @@ pub struct ExpGameModel {
     pending: std::collections::VecDeque<String>,
 }
 
+/// A server to start. `setup` runs only if the server has no session yet.
+pub struct Connection<'a, F> {
+    pub server: &'a Path,
+    /// The save after its option: `--state` resumes it, `--new-state` refuses one that exists.
+    pub state: Option<(&'a str, &'a Path)>,
+    pub setup: F,
+}
+
 impl ExpGameModel {
     pub fn connect(server: &Path, scenario: &Path, state: Option<&Path>) -> io::Result<Self> {
-        let mut cmd = Command::new(server);
-        if let Some(path) = state {
-            cmd.arg("--state").arg(path);
+        Self::open(Connection {
+            server,
+            state: state.map(|path| ("--state", path)),
+            setup: || Ok(serde_json::from_slice(&std::fs::read(scenario)?)?),
+        })
+    }
+
+    pub fn open<F: FnOnce() -> io::Result<Value>>(
+        connection: Connection<'_, F>,
+    ) -> io::Result<Self> {
+        let mut cmd = Command::new(connection.server);
+        if let Some((option, path)) = connection.state {
+            cmd.arg(option).arg(path);
         }
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let reader = BufReader::new(child.stdout.take().unwrap());
@@ -593,7 +611,7 @@ impl ExpGameModel {
         }
         let mut result = server.ask(json!({"op":"Query"}))?;
         if result["code"] == "no_session" {
-            let setup: Value = serde_json::from_slice(&std::fs::read(scenario)?)?;
+            let setup = (connection.setup)()?;
             result = server.ask(json!({"op":"Open","version":1,"setup":setup}))?;
         }
         if !result["state"].is_object() {
