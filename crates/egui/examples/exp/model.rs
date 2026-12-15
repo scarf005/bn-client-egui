@@ -63,6 +63,8 @@ struct Frame {
     character: Vec<[String; 2]>,
     carried: Vec<[String; 2]>,
     terrain_below: BTreeMap<char, char>,
+    /// What the player sees of the viewport. Without it every square shows.
+    vision: Option<Vision>,
     /// By palette key, the tile ids to try in order after the palette's own.
     #[serde(default)]
     tile_fallbacks: BTreeMap<char, Vec<String>>,
@@ -70,6 +72,23 @@ struct Frame {
     #[serde(default)]
     tile_symbols: BTreeMap<char, char>,
     labels: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct Vision {
+    /// One row per viewport row: `1` for a square in sight, `0` for one that is not.
+    visible: Vec<String>,
+    below: Vec<Projection>,
+}
+
+/// A square of a lower level, seen through the opening above it.
+#[derive(Deserialize)]
+struct Projection {
+    position: [i32; 3],
+    /// Key into the viewport's palette.
+    glyph: char,
+    actor: Option<Actor>,
+    description: String,
 }
 
 #[derive(Deserialize)]
@@ -285,12 +304,16 @@ impl Scene {
         if !(1..=63).contains(&size.x) || !(1..=63).contains(&size.y) {
             return Err(io::Error::other("invalid viewport"));
         }
-        let index = |at| {
-            let p = xy(at) - xy(v.origin);
-            if !(0..size.x).contains(&p.x) || !(0..size.y).contains(&p.y) || at[2] != v.origin[2] {
-                return Err(io::Error::other("invalid viewport position"));
+        let index = |at: [i32; 3]| {
+            let offset = |axis: usize, len| {
+                at[axis]
+                    .checked_sub(v.origin[axis])
+                    .filter(|d| (0..len).contains(d))
+            };
+            match (offset(0, size.x), offset(1, size.y)) {
+                (Some(x), Some(y)) if at[2] == v.origin[2] => Ok((y * size.x + x) as usize),
+                _ => Err(io::Error::other("invalid viewport position")),
             }
-            Ok((p.y * size.x + p.x) as usize)
         };
         // A cell is reusable only at the same absolute position, with identical terrain,
         // actor, palette and tile lookups. Rebuild player and dropped-item squares on both
@@ -319,8 +342,54 @@ impl Scene {
         {
             dynamic[index(at)?] = true;
         }
+        // Hidden and projected squares are dynamic too, so neither outlives its frame.
+        let mut visible = vec![true; count];
+        let mut projected: BTreeMap<usize, (&Projection, u8)> = BTreeMap::new();
+        if let Some(vision) = &frame.vision {
+            let mask = &vision.visible;
+            if mask.len() != v.rows.len()
+                || mask.iter().any(|row| {
+                    row.len() != size.x as usize || row.bytes().any(|b| !matches!(b, b'0' | b'1'))
+                })
+            {
+                return Err(io::Error::other("invalid visibility mask"));
+            }
+            for (i, bit) in mask.iter().flat_map(|row| row.bytes()).enumerate() {
+                visible[i] = bit == b'1';
+                dynamic[i] |= !visible[i];
+            }
+            for below in &vision.below {
+                let [x, y, z] = below.position;
+                let i = index([x, y, v.origin[2]])?;
+                let depth = v.origin[2]
+                    .checked_sub(z)
+                    .and_then(|d| u8::try_from(d).ok())
+                    .filter(|d| *d > 0)
+                    .ok_or_else(|| io::Error::other("invalid projection level"))?;
+                if !v.palette.contains_key(&below.glyph) {
+                    return Err(io::Error::other("unknown glyph"));
+                }
+                if below
+                    .actor
+                    .as_ref()
+                    .is_some_and(|a| a.position != below.position)
+                {
+                    return Err(io::Error::other("invalid projection actor"));
+                }
+                if projected.insert(i, (below, depth)).is_some() {
+                    return Err(io::Error::other("duplicate projection"));
+                }
+                dynamic[i] = true;
+            }
+        }
         let fallbacks = |key: &char| frame.tile_fallbacks.get(key).cloned().unwrap_or_default();
         let symbol = |key: &char| frame.tile_symbols.get(key).copied();
+        // Every hidden square shares this cell and nothing is pushed onto it. Its glyph is a space,
+        // since the ASCII map paints the default NUL as text.
+        let blank = Arc::new(Cell {
+            glyph: ' ',
+            ..Default::default()
+        });
         let mut reused = vec![false; count];
         let mut cells = Vec::with_capacity(count);
         for (y, row) in v.rows.iter().enumerate() {
@@ -329,6 +398,10 @@ impl Scene {
             }
             for (x, ch) in row.chars().enumerate() {
                 let here = cells.len();
+                if !visible[here] {
+                    cells.push(blank.clone());
+                    continue;
+                }
                 let abs = xy(v.origin)
                     + Pos {
                         x: x as i32,
@@ -346,6 +419,9 @@ impl Scene {
                     reused[here] = true;
                     continue;
                 }
+                let (ch, depth) = projected
+                    .get(&here)
+                    .map_or((ch, 0), |(p, depth)| (p.glyph, *depth));
                 let id = v
                     .palette
                     .get(&ch)
@@ -357,7 +433,10 @@ impl Scene {
                     '#' | '%' => Rgb(211, 210, 195),
                     _ => Rgb(179, 159, 127),
                 };
-                let mut cell = Cell::default();
+                let mut cell = Cell {
+                    depth,
+                    ..Default::default()
+                };
                 let mut terrain = layer(id, symbol(&ch).unwrap_or(ch), color);
                 terrain.fallbacks = fallbacks(&ch);
                 if let Some((key, base)) = frame
@@ -386,11 +465,10 @@ impl Scene {
             let mut sprite = layer(&item.id, '*', Rgb(211, 156, 55));
             sprite.item = true;
             if let Some(at) = gear.ground {
-                push(
-                    Arc::make_mut(&mut cells[index(at)?]),
-                    sprite.clone(),
-                    &item.name,
-                );
+                let i = index(at)?;
+                if visible[i] {
+                    push(Arc::make_mut(&mut cells[i]), sprite.clone(), &item.name);
+                }
                 if !gear.can_take {
                     continue;
                 }
@@ -409,9 +487,14 @@ impl Scene {
             push(&mut cell, sprite, &item.name);
             list.cells.push(cell);
         }
-        for actor in &v.actors {
-            let i = index(actor.position)?;
-            if reused[i] {
+        // An actor below lies under one on this level.
+        let below = projected
+            .iter()
+            .filter_map(|(&i, (p, _))| Some(io::Result::Ok((i, p.actor.as_ref()?))));
+        let level = v.actors.iter().map(|a| Ok((index(a.position)?, a)));
+        for entry in below.chain(level) {
+            let (i, actor) = entry?;
+            if reused[i] || !visible[i] {
                 continue;
             }
             let cell = Arc::make_mut(&mut cells[i]);
@@ -429,11 +512,22 @@ impl Scene {
                     .extend(["jeans", "boots", "tshirt", coat, "hat_ball"].map(worn));
             }
         }
-        let player = Arc::make_mut(&mut cells[index(frame.position)?]);
-        let mut sprite = layer("player_male", '@', Rgb(248, 210, 75));
-        sprite.creature = true;
-        push(player, sprite, &labels["player"]);
-        player.layers.extend(outfit);
+        let here = index(frame.position)?;
+        if visible[here] {
+            let player = Arc::make_mut(&mut cells[here]);
+            let mut sprite = layer("player_male", '@', Rgb(248, 210, 75));
+            sprite.creature = true;
+            push(player, sprite, &labels["player"]);
+            player.layers.extend(outfit);
+        }
+        // The engine's own words for a square seen through an opening replace the ids and labels above.
+        for (&i, (below, _)) in &projected {
+            if visible[i] {
+                Arc::make_mut(&mut cells[i])
+                    .desc
+                    .clone_from(&below.description);
+            }
+        }
         let label = |key: &str| labels.get(key).map(String::as_str).unwrap_or_default();
         let sheet = panel(
             "character",
@@ -867,6 +961,144 @@ mod tests {
             let next = scene(extra.clone(), Some(&old));
             assert_ne!(old.cells[0], next.cells[0], "{extra}");
             assert_eq!(next.cells, scene(extra.clone(), None).cells, "{extra}");
+        }
+    }
+
+    /// `mapped` with a visibility mask of its one row and the squares seen below.
+    fn seen(mask: &str, below: Value) -> Value {
+        let mut extra = mapped();
+        extra["vision"] = json!({"visible":[mask],"below":below});
+        extra
+    }
+
+    /// A grate over soil two levels under the second square, with a resident on it.
+    fn lower() -> Value {
+        json!({"position":[1, 0, -2],"glyph":"A","description":"a grate far below",
+            "actor":{"id":4,"role":"Npc","position":[1, 0, -2]}})
+    }
+
+    #[test]
+    fn hidden_squares_expose_nothing() {
+        let mut extra = seen("000", json!([lower()]));
+        extra["viewport"] = json!({"origin":[0, 0, 0],"rows":["A?C"],
+            "palette":{"A":"t_grate","B":"t_soil","C":"t_floor"},
+            "actors":[{"id":1,"role":"Dog","position":[0, 0, 0]}],
+            "inventory":{"items":[{"ground":[0, 0, 0],"can_take":false,
+                "item":{"id":"rock","name":"rock","worn":false,"mass_g":1}}]}});
+        let blank = Cell {
+            glyph: ' ',
+            ..Cell::default()
+        };
+        for (i, cell) in scene(extra, None).cells.iter().enumerate() {
+            assert_eq!(**cell, blank, "cell {i}");
+        }
+    }
+
+    #[test]
+    fn hidden_squares_share_one_cell() {
+        // Drawing the actor below the second square would split it off.
+        let scene = scene(seen("001", json!([lower()])), None);
+        assert!(Arc::ptr_eq(&scene.cells[0], &scene.cells[1]));
+        assert!(!Arc::ptr_eq(&scene.cells[0], &scene.cells[2]));
+    }
+
+    #[test]
+    fn a_projection_draws_the_lower_terrain_and_its_actor() {
+        let scene = scene(seen("111", json!([lower()])), None);
+        let cell = &scene.cells[1];
+        assert_eq!((cell.glyph, cell.id.as_str()), ('@', "npc_male"));
+        assert_eq!((cell.desc.as_str(), cell.depth), ("a grate far below", 2));
+        let ids: Vec<_> = cell.layers.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids[..3], ["t_soil", "t_grate", "npc_male"]);
+        assert_eq!(cell.layers[0].fallbacks, ["t_dirt"]);
+        assert_eq!(cell.layers[1].fallbacks, ["t_grate_b", "t_grate_a"]);
+        assert_eq!(cell.layers[1].glyph, '#');
+        assert!(cell.layers[2].creature);
+        assert_eq!(scene.cells[0].depth, 0);
+
+        let mut bare = lower();
+        bare["actor"] = Value::Null;
+        let scene = self::scene(seen("111", json!([bare])), None);
+        let cell = &scene.cells[1];
+        assert_eq!((cell.glyph, cell.id.as_str()), ('#', "t_grate"));
+        assert_eq!(cell.desc, "a grate far below");
+    }
+
+    #[test]
+    fn a_frame_without_vision_shows_every_square() {
+        let plain = scene(mapped(), None);
+        let mut null = mapped();
+        null["vision"] = Value::Null;
+        assert_eq!(plain.cells, scene(null, None).cells);
+        assert_eq!(plain.cells, scene(seen("111", json!([])), None).cells);
+    }
+
+    #[test]
+    fn a_vision_change_rebuilds_only_the_squares_it_touches() {
+        let with = |key: &str, value: Value| {
+            let mut below = lower();
+            below[key] = value;
+            seen("111", json!([below]))
+        };
+        // Each frame follows the one before it, and the first square stays in plain sight.
+        let frames = [
+            seen("111", json!([])),
+            seen("101", json!([])),
+            seen("111", json!([])),
+            seen("111", json!([lower()])),
+            with("glyph", json!("C")),
+            with("description", json!("soil")),
+            with("actor", json!({"id":4,"role":"Dog","position":[1, 0, -2]})),
+            with("actor", Value::Null),
+            seen("101", json!([lower()])),
+            mapped(),
+        ];
+        let mut old = scene(mapped(), None);
+        for (n, extra) in frames.into_iter().enumerate() {
+            let next = scene(extra.clone(), Some(&old));
+            assert!(Arc::ptr_eq(&old.cells[0], &next.cells[0]), "frame {n}");
+            assert_eq!(next.cells, scene(extra, None).cells, "frame {n}");
+            assert_eq!(old.cells[1] == next.cells[1], n == 0, "frame {n}");
+            old = next;
+        }
+    }
+
+    #[test]
+    fn malformed_vision_is_an_error() {
+        let error = |extra: Value| Scene::from_frame(frame(extra), None).err();
+        assert!(error(seen("101", json!([lower()]))).is_none());
+        for mask in ["", "11", "1111", "1x1", "1é"] {
+            assert!(error(seen(mask, json!([]))).is_some(), "{mask}");
+        }
+        for rows in [json!([]), json!(["111", "111"])] {
+            let mut extra = seen("111", json!([]));
+            extra["vision"]["visible"] = rows.clone();
+            assert!(error(extra).is_some(), "{rows}");
+        }
+        for at in [
+            [3, 0, -1],
+            [-1, 0, -1],
+            [1, 1, -1],
+            [1, 0, 0],
+            [1, 0, 1],
+            [1, 0, -256],
+            [i32::MIN, i32::MAX, i32::MIN],
+        ] {
+            let mut below = lower();
+            below["position"] = json!(at);
+            below["actor"] = Value::Null;
+            assert!(error(seen("111", json!([below]))).is_some(), "{at:?}");
+        }
+        let mut unknown = lower();
+        unknown["glyph"] = json!("Z");
+        let mut strayed = lower();
+        strayed["actor"]["position"] = json!([1, 0, 0]);
+        for below in [
+            json!([unknown]),
+            json!([strayed]),
+            json!([lower(), lower()]),
+        ] {
+            assert!(error(seen("111", below.clone())).is_some(), "{below}");
         }
     }
 }
