@@ -569,6 +569,9 @@ mod tests {
             stopped: false,
             log: Vec::new(),
             pending: Default::default(),
+            preview_route: false,
+            preview: None,
+            asked: None,
         }
     }
 

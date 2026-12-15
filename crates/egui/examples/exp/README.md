@@ -26,8 +26,13 @@ menu and its map picker, loads them in this order. Without the option no mods lo
   --mod /path/to/first_mod --mod "/path/to/second mod"
 ```
 
-The orchard bindings use arrows or h/j/k/l for walking, i and @ to toggle the inventory and
-character sheet, . to wait, S to sleep for up to a day, and R to branch from the beginning.
+A click on the map walks there at once. With `--preview-route` the first click shows the server's
+route and a second click on the same square walks it. A click on another square replaces the route,
+and a right click or any command clears it. The option also applies to the games of the menu.
+
+The orchard and the generated BN maps bind arrows or h/j/k/l for walking and y/u/b/n or 7/9/1/3 for
+diagonal steps. The orchard bindings also use i and @ to toggle the inventory and character sheet,
+. to wait, S to sleep for up to a day, and R to branch from the beginning.
 Both windows can remain open during movement. Click an inventory or ground row to transfer
 an unworn item by stable ID. The orchard also offers d for inventory, g to pick up a single
 item, o or c for one adjacent door, E to eat and D to drink when the server offers them.
@@ -47,6 +52,8 @@ The startup sequence is Hello, Query, Open if necessary, then Desktop. A worker 
 stdio pipes and reads a fresh view after each accepted Submit. A command carries the session,
 actor, epoch and expected revision from the displayed frame. While it runs, at most 32 bound
 key presses wait in order. Each uses the latest bindings when it reaches the front.
+A route preview is a `Route` read with only the absolute target. It does not hold up commands,
+and the model drops an answer whose square is no longer the previewed one.
 Returning to a branch invalidates the map cache. The previous view supplies cells only if
 their world coordinates, terrain, actor, labels and palette still agree. Player and dropped
 item cells always rebuild. The adapter does not depend on an engine crate or a C++ library.

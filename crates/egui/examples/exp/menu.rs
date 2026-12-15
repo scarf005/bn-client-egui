@@ -89,6 +89,8 @@ pub struct Menu {
     starting: Option<Starting>,
     error: Option<String>,
     game: Option<App<ExpGameModel>>,
+    /// For every game this menu starts.
+    preview_route: bool,
 }
 
 /// The error, with the first of the paths that does not exist if that may be its cause.
@@ -192,7 +194,14 @@ impl Menu {
             starting: None,
             error: None,
             game: None,
+            preview_route: false,
         }
+    }
+
+    /// Whether a click in the games shows the route first instead of walking at once.
+    pub fn with_route_preview(mut self, on: bool) -> Self {
+        self.preview_route = on;
+        self
     }
 
     /// The last row.
@@ -269,6 +278,7 @@ impl Menu {
                 m.surrender_focus(id);
             }
         });
+        let model = model.with_route_preview(self.preview_route);
         self.game = Some(crate::game(model, self.setup.bn_root.as_deref()));
     }
 
@@ -695,16 +705,16 @@ mod tests {
         }
     }
 
-    /// The whole start with a real server: a new save, then the same save again.
+    /// The whole start with a real server: a new save, then the same save again, without and with route previews.
     #[test]
     #[ignore = "needs EXP_SERVER and EXP_SCENARIO"]
     fn menu_opens_and_resumes_a_live_game() {
         let path = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
         let scratch = Scratch::new();
-        let state = scratch.0.join("game.state");
-        for resumed in [false, true] {
+        for (preview, resumed) in [(false, false), (false, true), (true, false), (true, true)] {
+            let state = scratch.0.join(format!("{preview}.state"));
             let before = resumed.then(|| std::fs::read(&state).unwrap());
-            let mut menu = menu("");
+            let mut menu = menu("").with_route_preview(preview);
             menu.setup.server.program = path("EXP_SERVER");
             let entry = &mut menu.setup.descriptor.entries[0];
             entry.state = Some(state.clone());
@@ -716,7 +726,8 @@ mod tests {
             press(&mut h, Key::Enter);
             settle(&mut h);
             assert_eq!(h.state().error, None);
-            assert!(h.state().game.is_some());
+            let game = h.state().game.as_ref().unwrap();
+            assert_eq!(game.model.preview_route, preview);
             assert!(h.query_by_label("Leave").is_none());
             if let Some(before) = before {
                 assert!(std::fs::read(&state).unwrap() == before, "the save changed");

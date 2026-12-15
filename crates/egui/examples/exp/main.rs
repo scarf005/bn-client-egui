@@ -27,6 +27,9 @@ struct Options {
     /// A mod directory for the server. Repeat it to load several in this order.
     #[arg(long = "mod", value_name = "PATH")]
     mods: Vec<PathBuf>,
+    /// Show the route to a clicked square first. A second click there walks it, a right click clears it.
+    #[arg(long)]
+    preview_route: bool,
 }
 
 impl Options {
@@ -68,11 +71,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     let start = match &args.menu {
         Some(path) => Start::Menu(menu::Descriptor::load(path)?),
-        None => Start::Game(Box::new(model::ExpGameModel::load(model::GameFiles {
-            server: &server,
-            scenario: &args.scenario,
-            state: args.state.as_deref(),
-        })?)),
+        None => {
+            let model = model::ExpGameModel::load(model::GameFiles {
+                server: &server,
+                scenario: &args.scenario,
+                state: args.state.as_deref(),
+            })?;
+            Start::Game(Box::new(model.with_route_preview(args.preview_route)))
+        }
     };
     eframe::run_native(
         "Cataclysm-exp",
@@ -84,12 +90,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model::configure(&cc.egui_ctx, args.bn_root.as_deref());
             Ok(match start {
                 Start::Game(model) => Box::new(game(*model, args.bn_root.as_deref())),
-                Start::Menu(descriptor) => Box::new(menu::Menu::new(menu::Setup {
-                    descriptor,
-                    server,
-                    bn_root: args.bn_root,
-                    tools,
-                })),
+                Start::Menu(descriptor) => {
+                    let menu = menu::Menu::new(menu::Setup {
+                        descriptor,
+                        server,
+                        bn_root: args.bn_root,
+                        tools,
+                    });
+                    Box::new(menu.with_route_preview(args.preview_route))
+                }
             })
         }),
     )?;
@@ -125,5 +134,14 @@ mod tests {
         assert_eq!(args.state.as_deref(), Some(Path::new("/a.state")));
         assert!(parse(&["--mod"]).is_err());
         assert!(parse(&["--mod", "/a", "/b"]).is_err(), "one path each");
+    }
+
+    #[test]
+    fn route_previews_are_off_unless_asked_for() {
+        assert!(!parse(&[]).unwrap().preview_route);
+        assert!(!parse(&["--menu", "/menu.json"]).unwrap().preview_route);
+        assert!(parse(&["--preview-route"]).unwrap().preview_route);
+        let menu = parse(&["--menu", "/menu.json", "--preview-route"]);
+        assert!(menu.unwrap().preview_route);
     }
 }

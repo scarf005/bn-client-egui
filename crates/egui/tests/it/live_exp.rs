@@ -498,17 +498,24 @@ fn a_click_walks_to_the_square_and_rewind_returns() {
 
 /// A stand-in server that records what the client sends, rejects the first action and accepts the rest.
 /// While the file `hold` exists, an action waits for a line from the pipe `gate`.
+/// The lines of the file `routes` answer the questions for routes, one each.
 #[cfg(unix)]
 const RECORDER: &str = r#"#!/bin/sh
 dir=${0%/*}
 mkfifo "$dir/gate"
 frame=before
 refused=
+asked=0
 while IFS= read -r line; do
     case $line in
     *'"op":"Hello"'*) echo '{"version":1}' ;;
     *'"op":"Query"'*) echo '{"state":{}}' ;;
     *'"op":"Desktop"'*) cat "$dir/$frame" ;;
+    *'"op":"Route"'*)
+        printf '%s\n' "$line" >> "$dir/sent"
+        asked=$((asked + 1))
+        sed -n "${asked}p" "$dir/routes"
+        ;;
     *)
         printf '%s\n' "$line" >> "$dir/sent"
         if [ -e "$dir/hold" ]; then read -r _ < "$dir/gate"; fi
@@ -580,13 +587,23 @@ struct StandIn<'a> {
     window: egui::Vec2,
     /// What the server shows before and after it accepts an action.
     views: [Grass; 2],
+    /// What the server answers to each question for a route. Without it the client asks for none.
+    routes: Option<&'a [serde_json::Value]>,
 }
 
 /// The client on the stand-in server.
 #[cfg(unix)]
 fn open_stand_in(stand_in: StandIn) -> H {
     use std::os::unix::fs::PermissionsExt;
-    let StandIn { dir, window, views } = stand_in;
+    let StandIn {
+        dir,
+        window,
+        views,
+        routes,
+    } = stand_in;
+    let replies = routes.unwrap_or_default().iter();
+    let replies: String = replies.map(|reply| format!("{reply}\n")).collect();
+    std::fs::write(dir.join("routes"), replies).unwrap();
     for (name, view) in ["before", "after"].iter().zip(&views) {
         std::fs::write(dir.join(name), desktop(view)).unwrap();
     }
@@ -594,6 +611,7 @@ fn open_stand_in(stand_in: StandIn) -> H {
     std::fs::write(&server, RECORDER).unwrap();
     std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
     let model = ExpGameModel::connect(&server, &dir.join("unused"), None).unwrap();
+    let model = model.with_route_preview(routes.is_some());
     let mut h: H = Harness::builder().with_size(window).build_ui_state(
         |ui, app: &mut App<ExpGameModel>| app.show(ui),
         model::app(model),
@@ -633,6 +651,7 @@ fn a_view_cut_at_the_worlds_edge_keeps_the_player_on_the_screen() {
         dir: &dir,
         window: egui::vec2(1120., 720.),
         views: [cut, whole],
+        routes: None,
     });
     // Three steps closer, the 16 point squares of the ASCII map are about as large as those of a 32 pixel tileset.
     let room = h.get_by_label("Map").rect();
@@ -682,24 +701,32 @@ fn a_view_cut_at_the_worlds_edge_keeps_the_player_on_the_screen() {
 }
 
 #[cfg(unix)]
-#[test]
-fn a_map_click_sends_one_absolute_travel_target() {
-    use serde_json::json;
+const SIZE: Pos = Pos { x: 9, y: 7 };
 
-    const SIZE: Pos = Pos { x: 9, y: 7 };
-    let dir = crate::common::scratch("exp-click");
+/// Two views of `SIZE` below ground. The first straddles x = 0, the second lies elsewhere.
+#[cfg(unix)]
+fn open_below(dir: &std::path::Path, routes: Option<&[serde_json::Value]>) -> H {
     let view = |revision, origin| Grass {
         revision,
         origin,
         size: SIZE,
         player: Pos { x: 4, y: 3 },
     };
-    // The first view straddles x = 0, the second lies elsewhere, both below ground.
-    let mut h = open_stand_in(StandIn {
-        dir: &dir,
+    open_stand_in(StandIn {
+        dir,
         window: egui::vec2(1440., 960.),
         views: [view(7, [-5, 120, -2]), view(8, [-9, 117, -2])],
-    });
+        routes,
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn a_map_click_sends_one_absolute_travel_target() {
+    use serde_json::json;
+
+    let dir = crate::common::scratch("exp-click");
+    let mut h = open_below(&dir, None);
 
     let click = |h: &mut H, at: Pos| {
         click_square(h, at);
@@ -754,4 +781,97 @@ fn a_map_click_sends_one_absolute_travel_target() {
     let revisions: Vec<_> = sent.iter().map(|r| r["expect_revision"].clone()).collect();
     assert_eq!(revisions, [7, 7, 8, 8, 8]);
     assert!(sent.iter().all(|r| r["op"] == "Submit" && r["epoch"] == 3));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_previewed_route_is_walked_by_a_second_click_and_cleared_by_a_right_click() {
+    use serde_json::json;
+
+    // View squares of the first view with their absolute targets, and one of the second.
+    let (detour, detour_at) = (Pos { x: 6, y: 3 }, [1, 123, -2]);
+    let (plain, plain_at) = (Pos { x: 6, y: 2 }, [1, 122, -2]);
+    let (walled, walled_at) = (Pos { x: 2, y: 2 }, [-3, 122, -2]);
+    let (later, later_at) = (Pos { x: 6, y: 3 }, [-3, 120, -2]);
+    let found = |steps: &[[i32; 3]]| json!({"status":"Route","steps":steps});
+    let short = found(&[[0, 122, -2], plain_at]);
+    let routes = [
+        // One step down the stairs and one outside the view.
+        found(&[[0, 123, -2], [0, 123, -3], [0, 90, -2], detour_at]),
+        json!({"status":"Rejected","detail":"Nobody gets there.","code":"no_route"}),
+        json!({"status":"Route","steps":[[-3, 122]]}),
+        short.clone(),
+        short.clone(),
+        short,
+        found(&[later_at]),
+    ];
+    let dir = crate::common::scratch("exp-preview");
+    let mut h = open_below(&dir, Some(&routes));
+    let start = at(&h);
+    // The model wakes the client once for each answer and each cleared preview.
+    let (wake, woken) = std::sync::mpsc::channel();
+    let wake = move || {
+        let _ = wake.send(());
+    };
+    h.state_mut().model.set_waker(std::sync::Arc::new(wake));
+    let route_after_wake = |h: &mut H| {
+        woken.recv_timeout(Duration::from_secs(10)).unwrap();
+        h.run_steps(3);
+        h.state().model.route()
+    };
+    let click = |h: &mut H, at: Pos| {
+        click_square(h, at);
+        route_after_wake(h)
+    };
+
+    assert_eq!(click(&mut h, detour), [Pos { x: 5, y: 3 }, detour]);
+    // Neither a refusal nor a broken answer leaves something to confirm.
+    for said in ["Nobody gets there.", "invalid route"] {
+        assert!(click(&mut h, walled).is_empty());
+        h.get_by_label(said);
+    }
+    let short = [Pos { x: 5, y: 2 }, plain];
+    assert_eq!(click(&mut h, plain), short);
+    h.get_by_label("Map").click_secondary();
+    h.step();
+    assert!(route_after_wake(&mut h).is_empty());
+    assert!(h.query_by_label("Map actions").is_none());
+    assert_eq!(click(&mut h, plain), short);
+    assert_eq!(at(&h), start, "no preview moves the player");
+
+    // The stand-in refuses the first walk, and the next preview gives way to a key.
+    assert!(click(&mut h, plain).is_empty());
+    h.get_by_label("No way through.");
+    assert_eq!(click(&mut h, plain), short);
+    assert!(h.state_mut().model.press("l"));
+    assert!(route_after_wake(&mut h).is_empty());
+    assert_eq!(h.state().model.origin(), Pos { x: -9, y: 117 });
+    assert_eq!(click(&mut h, later), [later]);
+    assert!(click(&mut h, later).is_empty());
+
+    let ask = |target: [i32; 3]| json!({"op":"Route","target":target});
+    let travel = |target: [i32; 3]| json!({"kind":"Travel","target":target});
+    let sent = recorded(&dir);
+    // A question is compared whole, since it carries nothing but its target.
+    let requests: Vec<_> = sent
+        .iter()
+        .map(|r| r.get("action").unwrap_or(r).clone())
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            ask(detour_at),
+            ask(walled_at),
+            ask(walled_at),
+            ask(plain_at),
+            ask(plain_at),
+            travel(plain_at),
+            ask(plain_at),
+            json!({"kind":"Move","delta":[1,0,0]}),
+            ask(later_at),
+            travel(later_at),
+        ]
+    );
+    let revisions = sent.iter().filter_map(|r| r.get("expect_revision"));
+    assert_eq!(revisions.collect::<Vec<_>>(), [7, 7, 8]);
 }

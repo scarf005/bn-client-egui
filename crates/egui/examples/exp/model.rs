@@ -11,7 +11,7 @@ use bn_client_core::sidebar::{Line, Span};
 use bn_client_egui::{
     ActionEntry, Cell, GameModel, Layer, Pos, Rgb, fonts,
     kit::tokens,
-    protocol::{ItemList, ItemListId, PanelKind, Screen, Text},
+    protocol::{ItemList, ItemListId, PanelKind, Screen, Text, TileAction},
     transport::Waker,
 };
 use eframe::egui;
@@ -209,6 +209,35 @@ impl Server {
             return Err(io::Error::other(reply.to_string()));
         }
         Ok(Update::Scene(self.view()?))
+    }
+
+    /// Asks for a route, which changes nothing in the game. Only a broken pipe is an error here.
+    fn route(&mut self, request: Value) -> io::Result<Update> {
+        let target = request["target"].clone();
+        let reply = self.exchange(request)?;
+        Ok(Update::Route(read_route(&reply, &target)))
+    }
+}
+
+/// The steps of a `Route` reply, or why there are none to show.
+fn read_route(reply: &[u8], target: &Value) -> Result<Vec<[i32; 3]>, String> {
+    #[derive(Deserialize)]
+    #[serde(tag = "status")]
+    enum Reply {
+        Route {
+            steps: Vec<[i32; 3]>,
+        },
+        Rejected {
+            #[serde(default)]
+            detail: String,
+        },
+    }
+    match serde_json::from_slice(reply) {
+        Ok(Reply::Route { steps }) if steps.last().is_none_or(|last| json!(last) == *target) => {
+            Ok(steps)
+        }
+        Ok(Reply::Rejected { detail }) => Err(detail),
+        _ => Err("invalid route".to_owned()),
     }
 }
 
@@ -622,6 +651,18 @@ impl Scene {
 enum Update {
     Scene(Arc<Scene>),
     Rejected(String),
+    /// The answer to the question in `ExpGameModel::asked`.
+    Route(Result<Vec<[i32; 3]>, String>),
+}
+
+/// The most requests on their way to the worker: one question for a route and one command after it.
+const REQUESTS: usize = 2;
+
+/// The route to the square clicked last, in absolute coordinates.
+struct Preview {
+    target: [i32; 3],
+    /// From the first step to the target. Empty until the server answers.
+    steps: Vec<[i32; 3]>,
 }
 
 pub struct ExpGameModel {
@@ -633,6 +674,12 @@ pub struct ExpGameModel {
     stopped: bool,
     log: Vec<String>,
     pending: std::collections::VecDeque<String>,
+    /// A click shows the route and a second one walks it. Otherwise the first click walks.
+    pub(super) preview_route: bool,
+    /// None while a command runs, so every answer about a route is about the shown frame.
+    preview: Option<Preview>,
+    /// The target the server is finding a route to. It may no longer be the previewed one.
+    asked: Option<[i32; 3]>,
 }
 
 /// How to start the server. Only the command line supplies it, never a file.
@@ -713,13 +760,16 @@ impl ExpGameModel {
         }
         let scene = server.view()?;
         let log = Vec::new();
-        let (tx, requests) = mpsc::sync_channel::<(Value, Waker)>(1);
+        let (tx, requests) = mpsc::sync_channel::<(Value, Waker)>(REQUESTS);
         let (events, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("exp-stdio".into())
             .spawn(move || {
                 for (request, wake) in requests {
-                    let reply = server.send(request);
+                    let reply = match request["op"] == "Route" {
+                        true => server.route(request),
+                        false => server.send(request),
+                    };
                     let failed = reply.is_err();
                     if events.send(reply).is_err() {
                         break;
@@ -739,10 +789,63 @@ impl ExpGameModel {
             stopped: false,
             log,
             pending: Default::default(),
+            preview_route: false,
+            preview: None,
+            asked: None,
         })
     }
 
+    /// Whether a click on the map shows the route first instead of walking at once.
+    pub fn with_route_preview(mut self, on: bool) -> Self {
+        self.preview_route = on;
+        self
+    }
+
+    /// Drops the shown route for the one to `target`. A target still waiting for its route keeps waiting.
+    fn plan(&mut self, target: [i32; 3]) {
+        if self.busy || self.stopped || self.preview.as_ref().is_some_and(|p| p.target == target) {
+            return;
+        }
+        let steps = Vec::new();
+        self.preview = Some(Preview { target, steps });
+        self.ask();
+    }
+
+    /// Asks for the previewed route. One question is out at a time, and its answer asks the next.
+    fn ask(&mut self) {
+        let Some(Preview { target, .. }) = self.preview else {
+            return;
+        };
+        if self.asked.is_some() {
+            return;
+        }
+        let request = json!({"op":"Route","target":target});
+        match self.tx.try_send((request, self.wake.clone())) {
+            Ok(()) => self.asked = Some(target),
+            Err(_) => self.preview = None,
+        }
+    }
+
+    /// Takes the answer to the last question, unless the preview is gone or has another target by now.
+    fn planned(&mut self, route: Result<Vec<[i32; 3]>, String>) {
+        let asked = self.asked.take();
+        let Some(preview) = self.preview.as_mut().filter(|p| Some(p.target) == asked) else {
+            self.ask();
+            return;
+        };
+        match route {
+            Ok(steps) if !steps.is_empty() => preview.steps = steps,
+            Ok(_) => self.preview = None,
+            Err(error) => {
+                self.preview = None;
+                self.say(error);
+            }
+        }
+    }
+
     fn submit(&mut self, action: Value) -> bool {
+        // Whatever the command does, the route was found before it.
+        self.preview = None;
         if self.busy || self.stopped {
             return false;
         }
@@ -768,7 +871,7 @@ impl GameModel for ExpGameModel {
         self.busy
     }
     fn poll(&mut self) {
-        if !self.busy {
+        if !self.busy && self.asked.is_none() {
             return;
         }
         let update = match self.rx.try_recv() {
@@ -776,8 +879,14 @@ impl GameModel for ExpGameModel {
             Err(mpsc::TryRecvError::Empty) => return,
             Err(e) => Err(io::Error::other(e)),
         };
-        self.busy = false;
+        let busy = std::mem::take(&mut self.busy);
         match update {
+            Ok(Update::Route(route)) => {
+                self.busy = busy;
+                self.planned(route);
+                // The answer to a command sent after the question may have come with the same wake.
+                return self.poll();
+            }
             Ok(Update::Rejected(error)) => self.say(error),
             Ok(Update::Scene(scene)) => {
                 self.scene = scene;
@@ -785,6 +894,8 @@ impl GameModel for ExpGameModel {
             }
             Err(e) => {
                 self.stopped = true;
+                self.preview = None;
+                self.asked = None;
                 self.say(e.to_string());
             }
         }
@@ -861,8 +972,34 @@ impl GameModel for ExpGameModel {
         }
         // The frame's origin is absolute and may be negative. The view shows its level only.
         let Pos { x, y } = self.origin() + at;
-        let z = self.scene.frame.viewport.origin[2];
-        self.submit(json!({"kind":"Travel","target":[x, y, z]}));
+        let target = [x, y, self.scene.frame.viewport.origin[2]];
+        let shown = |p: &Preview| p.target == target && !p.steps.is_empty();
+        if self.preview_route && !self.preview.as_ref().is_some_and(shown) {
+            self.plan(target);
+            return;
+        }
+        self.submit(json!({"kind":"Travel","target":target}));
+    }
+    fn route(&self) -> Vec<Pos> {
+        // A detour may leave the view or its level. Those steps have no square to mark.
+        let [left, top, level] = self.scene.frame.viewport.origin;
+        let steps = self.preview.iter().flat_map(|p| &p.steps);
+        steps
+            .filter(|[_, _, z]| *z == level)
+            .filter_map(|[x, y, _]| {
+                let (x, y) = (x.checked_sub(left)?, y.checked_sub(top)?);
+                Some(Pos { x, y })
+            })
+            .filter(|at| self.scene.index(*at).is_some())
+            .collect()
+    }
+    fn tile_actions(&mut self, _at: Pos) -> Option<Vec<TileAction>> {
+        // The server lists no actions, so the right click opens no menu and only clears the preview. The map
+        // has read the route of this frame by then.
+        if self.preview.take().is_some() {
+            (self.wake)();
+        }
+        Some(Vec::new())
     }
     fn watched_panel(&self, panel: PanelKind) -> Option<&Screen> {
         Some(match panel {
@@ -1451,5 +1588,289 @@ mod tests {
             let wire = json!({"start":start,"tiles":"M"});
             assert!(serde_json::from_value::<Run>(wire).is_err(), "{start}");
         }
+    }
+
+    /// A model whose worker is the test. The view's corner is at (5, -3, -1), the player two squares east.
+    struct Bench {
+        model: ExpGameModel,
+        requests: mpsc::Receiver<(Value, Waker)>,
+        replies: mpsc::Sender<io::Result<Update>>,
+    }
+
+    const NEAR: Pos = Pos { x: 1, y: 0 };
+    const FAR: Pos = Pos { x: 0, y: 0 };
+
+    impl Bench {
+        fn new(preview_route: bool) -> Self {
+            let (tx, requests) = mpsc::sync_channel(REQUESTS);
+            let (replies, rx) = mpsc::channel();
+            let model = ExpGameModel {
+                scene: Self::view(1),
+                tx,
+                rx,
+                wake: Arc::new(|| {}),
+                busy: false,
+                stopped: false,
+                log: Vec::new(),
+                pending: Default::default(),
+                preview_route,
+                preview: None,
+                asked: None,
+            };
+            Self {
+                model,
+                requests,
+                replies,
+            }
+        }
+
+        fn view(revision: u64) -> Arc<Scene> {
+            let extra = json!({"revision":revision,"position":[7, -3, -1],
+                "viewport":{"origin":[5, -3, -1],"rows":["ABC"],"actors":[],"inventory":null,
+                    "palette":{"A":"t_grate","B":"t_soil","C":"t_floor"}},
+                "bindings":[{"id":"RIGHT","name":"East","keys":["l"],
+                    "action":{"kind":"Move","delta":[1, 0, 0]}}]});
+            Arc::new(scene(extra, None))
+        }
+
+        /// What the worker was sent since the last call.
+        fn sent(&self) -> Vec<Value> {
+            let requests = self.requests.try_iter();
+            requests.map(|(request, _)| request).collect()
+        }
+
+        fn reply(&self, update: Update) {
+            assert!(self.replies.send(Ok(update)).is_ok());
+        }
+
+        fn answer(&mut self, update: Update) {
+            self.reply(update);
+            self.model.poll();
+        }
+
+        /// Clicks `at` and shows a route of that one step.
+        fn preview(&mut self, at: Pos) {
+            self.model.travel(at);
+            assert_eq!(self.sent(), [question(at)]);
+            self.answer(straight(at));
+            assert_eq!(self.model.route(), [at]);
+        }
+    }
+
+    fn absolute(at: Pos) -> [i32; 3] {
+        [at.x + 5, at.y - 3, -1]
+    }
+
+    fn question(at: Pos) -> Value {
+        json!({"op":"Route","target":absolute(at)})
+    }
+
+    fn straight(at: Pos) -> Update {
+        Update::Route(Ok(vec![absolute(at)]))
+    }
+
+    fn submitted(revision: u64, action: Value) -> Value {
+        json!({"op":"Submit","session":"tiles","actor":"player","epoch":1,
+            "expect_revision":revision,"action":action})
+    }
+
+    fn walk(revision: u64, at: Pos) -> Value {
+        submitted(revision, json!({"kind":"Travel","target":absolute(at)}))
+    }
+
+    fn step(revision: u64) -> Value {
+        submitted(revision, json!({"kind":"Move","delta":[1, 0, 0]}))
+    }
+
+    #[test]
+    fn without_previews_the_first_click_walks() {
+        let mut bench = Bench::new(false);
+        bench.model.travel(NEAR);
+        assert!(bench.model.busy());
+        assert_eq!(bench.sent(), [walk(1, NEAR)]);
+        assert_eq!(bench.model.tile_actions(NEAR), Some(vec![]));
+        bench.answer(Update::Scene(Bench::view(2)));
+        bench.model.travel(NEAR);
+        assert_eq!(bench.sent(), [walk(2, NEAR)]);
+    }
+
+    #[test]
+    fn the_first_click_shows_the_route_and_the_second_walks_it() {
+        let mut bench = Bench::new(true);
+        bench.model.travel(NEAR);
+        assert!(!bench.model.busy() && bench.model.route().is_empty());
+        // Nothing is shown yet, so another click has nothing to confirm and asks nothing new.
+        bench.model.travel(NEAR);
+        assert_eq!(bench.sent(), [question(NEAR)]);
+        bench.answer(straight(NEAR));
+        assert_eq!(bench.model.route(), [NEAR]);
+        assert!(!bench.model.busy() && bench.sent().is_empty());
+
+        bench.model.travel(NEAR);
+        assert!(bench.model.busy() && bench.model.route().is_empty());
+        assert_eq!(bench.sent(), [walk(1, NEAR)]);
+        bench.answer(Update::Scene(Bench::view(2)));
+        assert!(!bench.model.busy());
+        bench.preview(NEAR);
+        bench.model.travel(NEAR);
+        assert_eq!(bench.sent(), [walk(2, NEAR)]);
+        // The refused route is as gone as a walked one.
+        bench.answer(Update::Rejected("No way through.".into()));
+        assert_eq!(bench.model.messages(), ["No way through."]);
+        bench.preview(NEAR);
+    }
+
+    #[test]
+    fn another_square_replaces_the_preview() {
+        let mut bench = Bench::new(true);
+        bench.preview(NEAR);
+        bench.model.travel(FAR);
+        assert!(bench.model.route().is_empty());
+        // Only the last of the squares clicked during a question is asked about, after its answer.
+        bench.model.travel(NEAR);
+        bench.model.travel(FAR);
+        bench.model.travel(NEAR);
+        assert_eq!(bench.sent(), [question(FAR)]);
+        bench.answer(straight(FAR));
+        assert!(bench.model.route().is_empty());
+        assert_eq!(bench.sent(), [question(NEAR)]);
+        bench.answer(straight(NEAR));
+        assert_eq!(bench.model.route(), [NEAR]);
+
+        // A refusal of the replaced square is not news either.
+        bench.model.travel(FAR);
+        bench.model.travel(NEAR);
+        bench.answer(Update::Route(Err("No way through.".into())));
+        assert!(bench.model.messages().is_empty());
+        assert_eq!(bench.sent(), [question(FAR), question(NEAR)]);
+    }
+
+    #[test]
+    fn a_right_click_clears_a_shown_or_awaited_route() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let mut bench = Bench::new(true);
+        let wakes = Arc::new(AtomicU32::new(0));
+        let counter = wakes.clone();
+        bench.model.set_waker(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        bench.preview(NEAR);
+        assert_eq!(bench.model.tile_actions(FAR), Some(vec![]));
+        assert!(bench.model.route().is_empty());
+        assert_eq!(bench.model.tile_actions(FAR), Some(vec![]));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1, "one more frame");
+        assert!(!bench.model.busy() && bench.sent().is_empty());
+
+        bench.model.travel(NEAR);
+        assert_eq!(bench.sent(), [question(NEAR)], "not a confirmation");
+        bench.model.tile_actions(NEAR);
+        bench.answer(straight(NEAR));
+        assert!(bench.model.route().is_empty());
+        assert!(!bench.model.busy() && bench.sent().is_empty());
+        bench.preview(NEAR);
+    }
+
+    #[test]
+    fn a_command_outdates_the_preview_and_keys_still_queue() {
+        let mut bench = Bench::new(true);
+        bench.preview(NEAR);
+        assert!(bench.model.press("l"));
+        assert!(bench.model.route().is_empty());
+        assert_eq!(bench.sent(), [step(1)]);
+        bench.answer(Update::Rejected(String::new()));
+
+        // The worker has not even taken the question when the first key is pressed.
+        bench.model.travel(NEAR);
+        assert!(bench.model.press("l") && bench.model.press("l"));
+        assert!(bench.model.busy());
+        bench.model.travel(FAR);
+        assert_eq!(bench.sent(), [question(NEAR), step(1)]);
+        bench.answer(straight(NEAR));
+        assert!(bench.model.busy() && bench.model.route().is_empty());
+        bench.answer(Update::Scene(Bench::view(2)));
+        assert_eq!(bench.sent(), [step(2)], "the queued key");
+        bench.answer(Update::Scene(Bench::view(3)));
+        assert!(!bench.model.busy());
+
+        // One wake may stand for both answers.
+        bench.model.travel(NEAR);
+        assert!(bench.model.press("l"));
+        bench.reply(straight(NEAR));
+        bench.answer(Update::Scene(Bench::view(4)));
+        assert!(!bench.model.busy() && bench.model.route().is_empty());
+        assert_eq!(bench.sent(), [question(NEAR), step(3)]);
+        bench.preview(NEAR);
+        bench.model.travel(NEAR);
+        assert_eq!(bench.sent(), [walk(4, NEAR)]);
+    }
+
+    #[test]
+    fn a_square_without_a_route_is_never_walked() {
+        let mut bench = Bench::new(true);
+        for (route, said) in [
+            (Err("No way through.".to_owned()), vec!["No way through."]),
+            (Ok(vec![]), vec![]),
+        ] {
+            bench.preview(FAR);
+            bench.model.travel(NEAR);
+            bench.answer(Update::Route(route));
+            assert!(bench.model.route().is_empty());
+            assert_eq!(bench.model.messages(), said);
+            bench.model.travel(NEAR);
+            assert_eq!(bench.sent(), [question(NEAR), question(NEAR)]);
+            bench.answer(straight(NEAR));
+            bench.model.log.clear();
+        }
+
+        bench.model.travel(FAR);
+        assert_eq!(bench.sent(), [question(FAR)]);
+        assert!(bench.replies.send(Err(io::Error::other("gone"))).is_ok());
+        bench.model.poll();
+        assert_eq!(bench.model.messages(), ["gone"]);
+        bench.model.travel(FAR);
+        assert!(!bench.model.busy() && bench.sent().is_empty());
+    }
+
+    #[test]
+    fn a_route_marks_only_the_squares_of_the_view() {
+        let mut bench = Bench::new(true);
+        bench.model.travel(FAR);
+        let steps = vec![
+            [6, -3, -1],
+            [6, -3, -2],
+            [6, -4, -1],
+            [8, -3, -1],
+            [i32::MIN, i32::MAX, -1],
+            [5, -3, -1],
+        ];
+        bench.answer(Update::Route(Ok(steps)));
+        assert_eq!(bench.model.route(), [NEAR, FAR]);
+        // Squares outside the view cannot be asked about.
+        bench.model.travel(Pos { x: 3, y: 0 });
+        assert_eq!(bench.sent(), [question(FAR)]);
+        assert_eq!(bench.model.route(), [NEAR, FAR]);
+    }
+
+    #[test]
+    fn only_a_whole_route_to_the_target_is_read() {
+        let read = |reply: Value| read_route(reply.to_string().as_bytes(), &json!([2, -1, 0]));
+        let steps = vec![[1, 0, 0], [2, -1, 0]];
+        assert_eq!(read(json!({"status":"Route","steps":steps})), Ok(steps));
+        assert_eq!(read(json!({"status":"Route","steps":[]})), Ok(vec![]));
+        let refused = json!({"status":"Rejected","detail":"No way through.","code":"no_route"});
+        assert_eq!(read(refused), Err("No way through.".to_owned()));
+        for bad in [
+            json!({"status":"Route"}),
+            json!({"status":"Route","steps":[[1, 0, 0]]}),
+            json!({"status":"Route","steps":[[1, 0], [2, -1, 0]]}),
+            json!({"status":"Route","steps":[[1, 0, 0, 0], [2, -1, 0]]}),
+            json!({"status":"Route","steps":[[1.5, 0, 0], [2, -1, 0]]}),
+            json!({"status":"Completed"}),
+            json!({"steps":[[2, -1, 0]]}),
+            Value::Null,
+        ] {
+            assert!(read(bad.clone()).is_err(), "{bad}");
+        }
+        assert!(read_route(b"not json\n", &Value::Null).is_err());
     }
 }
