@@ -7,6 +7,10 @@ use std::path::Path;
 
 const COL: f32 = 8.;
 const ROW: f32 = 16.;
+/// Columns from one field of a row to the next. The narrow step leaves room for both fields
+/// beside a scroll bar when half of a small window holds only 30 columns.
+const WIDE_STEP: usize = 15;
+const NARROW_STEP: usize = 14;
 const MONO: FontId = FontId::monospace(16.);
 const GRAY: Color = Color::from_gray(150);
 const GREEN: Color = Color::from_rgb(0, 255, 0);
@@ -172,7 +176,7 @@ fn status(ui: &mut Ui, frame: &Frame, colors: &Palette, wide: bool) {
         0
     };
     for row in &rows[skip..] {
-        fields(row, if wide { 15 } else { 16 });
+        fields(row, if wide { WIDE_STEP } else { NARROW_STEP });
     }
     for key in ["place", "xyz", "date", "time"] {
         fields(&[key], 0);
@@ -182,7 +186,7 @@ fn status(ui: &mut Ui, frame: &Frame, colors: &Palette, wide: bool) {
         fields(&["rest", "thirst"], 22);
         fields(&["meals", "hunger"], 22);
     } else {
-        for key in ["weight", "water", "rest", "thirst", "hunger"] {
+        for key in ["weight", "water", "rest", "thirst", "meals", "hunger"] {
             fields(&[key], 0);
         }
     }
@@ -201,7 +205,7 @@ fn compass(ui: &mut Ui, frame: &Frame, colors: &Palette, wide: bool) {
             let Some([name, npc, monster]) = entry else {
                 continue;
             };
-            let x = 1 + i * if wide { 15 } else { 16 };
+            let x = 1 + i * if wide { WIDE_STEP } else { NARROW_STEP };
             runs.push((x, GRAY, name.as_str()));
             runs.push((x + 6, colors.text("info"), npc));
             runs.push((x + 10, colors.text("notice"), monster));
@@ -212,15 +216,21 @@ fn compass(ui: &mut Ui, frame: &Frame, colors: &Palette, wide: bool) {
         frame.readouts.get("residents"),
         frame.readouts.get("creatures"),
     ) {
-        line(
-            ui,
-            &[
-                (1, CYAN, &n.value),
-                (6, GRAY, &n.label),
-                (17, Color::YELLOW, &m.value),
-                (22, GRAY, &m.label),
-            ],
-        );
+        let x = if wide { 17 } else { 1 };
+        let runs = [
+            (1, CYAN, n.value.as_str()),
+            (6, GRAY, n.label.as_str()),
+            (x, Color::YELLOW, m.value.as_str()),
+            (x + 5, GRAY, m.label.as_str()),
+        ];
+        if wide {
+            line(ui, &runs);
+        } else {
+            // Side by side the counts need all 30 columns of a half-width sidebar.
+            // The second line is the sixth of the rows `sidebar` keeps for the narrow compass.
+            line(ui, &runs[..2]);
+            line(ui, &runs[2..]);
+        }
     }
 }
 
@@ -284,6 +294,10 @@ fn sidebar(ui: &mut Ui, model: &ExpGameModel) {
     let wide = ui.available_width() >= 44. * COL - 1.;
     let colors = Palette::get(ui);
     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+    if !wide {
+        // Beside its scroll bar a half-width sidebar keeps 29 whole columns.
+        ui.spacing_mut().scroll.bar_inner_margin = 2.;
+    }
     let opts = options(ui.ctx());
     let compact = ui.available_height() < 35. * ROW || opts.hide_minimap;
     let status_height = (ui.available_height() - 10. * ROW).max(ROW * 3.);
@@ -456,5 +470,228 @@ fn panel(ui: &mut Ui, model: &mut ExpGameModel, kind: PanelKind) {
         Some((true, id)) => model.pick_up(&id),
         Some((false, id)) => model.drop_item(&id),
         None => (),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::tests::scene, *};
+    use egui_kittest::{Harness, kittest::Queryable};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, mpsc};
+
+    /// The views of a half-width, a 32-column and a 44-column sidebar, with the sidebar's width.
+    const HALF: ([f32; 2], f32) = ([480., 320.], 240.);
+    const NARROW: ([f32; 2], f32) = ([640., 320.], 256.);
+    const WIDE: ([f32; 2], f32) = ([1280., 880.], 352.);
+
+    /// The readouts of a session, by key: label, value and state as the server words them.
+    fn readouts() -> Value {
+        let fields = [
+            ("arm_l", "L ARM", "|||||", "good"),
+            ("arm_r", "R ARM", "|||||", "good"),
+            ("leg_l", "L LEG", "|||||", "good"),
+            ("leg_r", "R LEG", "|||||", "good"),
+            ("head", "HEAD", "|||||", "good"),
+            ("torso", "TORSO", "|||||", "good"),
+            ("stamina", "Stam", "|||||", "good"),
+            ("move", "Move", "100(W)", "normal"),
+            ("speed", "Speed", "105", "normal"),
+            ("power", "Power", "719 kJ", "info"),
+            ("str", "Str", "8", "normal"),
+            ("dex", "Dex", "9", "normal"),
+            ("int", "Int", "10", "normal"),
+            ("per", "Per", "11", "normal"),
+            ("place", "Place", "cabin_strange_roof", "normal"),
+            ("xyz", "X,Y,Z", "13, 13, 0", "normal"),
+            ("date", "Date", "Day 1", "normal"),
+            ("time", "Time", "00:00:00", "normal"),
+            ("weight", "Wgt", "0.00/45.0 kg", "normal"),
+            ("water", "Water", "1500 mL", "info"),
+            ("rest", "Rest", "Tired", "notice"),
+            ("thirst", "Thirst", "Hydrated", "good"),
+            ("meals", "Food", "12", "normal"),
+            ("hunger", "Hunger", "Sated", "good"),
+            ("residents", "Residents", "3072", "info"),
+            ("creatures", "Creatures", "768", "notice"),
+        ];
+        fields
+            .into_iter()
+            .map(|(key, label, value, state)| {
+                let field = json!({"label":label,"value":value,"state":state});
+                (key.to_owned(), field)
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+
+    fn model(readouts: &Value) -> ExpGameModel {
+        let bearings = ["NW", "North", "NE", "West", "East", "SW", "South", "SE"]
+            .map(|name| [name, "12@", "34d"]);
+        let extra = json!({
+            "readouts":readouts,"history":[["normal", "A message."]],"bearings":bearings
+        });
+        ExpGameModel {
+            scene: Arc::new(scene(extra, None)),
+            tx: mpsc::sync_channel(1).0,
+            rx: mpsc::channel().1,
+            wake: Arc::new(|| {}),
+            busy: false,
+            stopped: false,
+            log: Vec::new(),
+            pending: Default::default(),
+        }
+    }
+
+    /// The sidebar of `model` at the right edge of a view, as the app places it.
+    fn show((size, width): ([f32; 2], f32), readouts: &Value) -> Harness<'static> {
+        let model = model(readouts);
+        let mut configured = false;
+        let mut h = Harness::builder().with_size(size).build_ui(move |ui| {
+            if !std::mem::replace(&mut configured, true) {
+                super::super::configure(ui.ctx(), None);
+            }
+            let layout = layout();
+            assert_eq!(
+                (layout.width)(ui.ctx(), ui.ctx().content_rect().width()),
+                width
+            );
+            let rect = ui.ctx().content_rect();
+            let rect = rect.with_min_x(rect.right() - width);
+            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            inner.set_clip_rect(rect);
+            (layout.sidebar)(&mut inner, &model);
+        });
+        h.run_steps(3);
+        h
+    }
+
+    /// A text of the sidebar: its first cell, its bounds and the bounds it is clipped to.
+    struct Run {
+        text: String,
+        column: f32,
+        rect: Rect,
+        clip: Rect,
+    }
+
+    impl Run {
+        fn cut(&self) -> bool {
+            self.rect.left() < self.clip.left() || self.rect.right() > self.clip.right()
+        }
+    }
+
+    fn runs(h: &Harness, (size, width): ([f32; 2], f32)) -> Vec<Run> {
+        let shapes = &h.output().shapes;
+        shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    Some(Run {
+                        text: t.galley.text().to_owned(),
+                        column: (rect.left() - (size[0] - width)) / COL,
+                        rect,
+                        clip: s.clip_rect,
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ordinary_values_fit_their_columns() {
+        for view in [HALF, NARROW, WIDE] {
+            let mut readouts = readouts();
+            if view != WIDE {
+                readouts["power"]["value"] = json!("1000 kJ");
+            }
+            let h = show(view, &readouts);
+            let runs = runs(&h, view);
+            let cut: Vec<_> = runs.iter().filter(|r| r.cut()).map(|r| &r.text).collect();
+            assert!(cut.is_empty(), "{view:?} cuts {cut:?}");
+            for (key, field) in readouts.as_object().unwrap() {
+                let value = field["value"].as_str().unwrap();
+                assert!(runs.iter().any(|r| r.text == value), "{view:?} lacks {key}");
+            }
+            let gauges = runs.iter().filter(|r| r.text == "|||||").count();
+            assert_eq!(gauges, 7, "{view:?}");
+            // What lies below the scrolling status is in sight as a whole.
+            for text in [
+                "A message.",
+                "NW",
+                "SE",
+                "3072",
+                "Residents",
+                "768",
+                "Creatures",
+            ] {
+                let run = runs.iter().find(|r| r.text == text).unwrap();
+                // A font's line may be taller than its row.
+                let seen = run.clip.intersect(run.rect).height();
+                assert!(seen >= ROW, "{view:?} shows {seen} points of {text}");
+            }
+            assert!(view.1 * 2. <= view.0[0], "{view:?} leaves too little map");
+        }
+    }
+
+    #[test]
+    fn narrow_lines_are_read_as_one_text() {
+        let h = show(HALF, &readouts());
+        for text in [
+            "L ARM: ||||| R ARM: |||||",
+            "Speed: 105 Power: 719 kJ",
+            "Food : 12",
+            "3072 Residents",
+            "768 Creatures",
+        ] {
+            h.get_by_label(text);
+        }
+    }
+
+    #[test]
+    fn wide_fields_keep_their_columns() {
+        let h = show(WIDE, &readouts());
+        let runs = runs(&h, WIDE);
+        for (text, column) in [
+            ("L ARM:", 1.),
+            ("HEAD :", 16.),
+            ("R ARM:", 31.),
+            ("719 kJ", 38.),
+            ("Water:", 23.),
+            ("12", 8.),
+            ("North", 16.),
+            ("NE", 31.),
+            ("3072", 1.),
+            ("Residents", 6.),
+            ("768", 17.),
+            ("Creatures", 22.),
+        ] {
+            let run = runs.iter().find(|r| r.text == text).unwrap();
+            assert_eq!(run.column, column, "{text}");
+        }
+    }
+
+    #[test]
+    fn long_values_never_reach_another_column() {
+        let long = "9".repeat(60);
+        let mut readouts = readouts();
+        for key in ["speed", "power", "residents", "creatures"] {
+            readouts[key]["value"] = json!(long);
+        }
+        for view in [HALF, NARROW, WIDE] {
+            let h = show(view, &readouts);
+            let runs = runs(&h, view);
+            assert_eq!(runs.iter().filter(|r| r.text == long).count(), 4);
+            for (i, run) in runs.iter().enumerate().filter(|(_, r)| r.text == long) {
+                assert!(run.clip.right() <= view.0[0], "{view:?}");
+                // The run after it on the same line, if there is one.
+                if let Some(next) = runs[i + 1..].first()
+                    && next.rect.center().y == run.rect.center().y
+                {
+                    assert!(run.clip.right() <= next.rect.left(), "{view:?}");
+                }
+            }
+        }
     }
 }

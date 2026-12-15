@@ -904,7 +904,7 @@ mod tests {
         serde_json::from_str(&wire.to_string()).unwrap()
     }
 
-    fn scene(extra: Value, previous: Option<&Scene>) -> Scene {
+    pub(super) fn scene(extra: Value, previous: Option<&Scene>) -> Scene {
         Scene::from_frame(frame(extra), previous).unwrap()
     }
 
