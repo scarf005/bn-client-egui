@@ -373,3 +373,50 @@ fn sidebar_options_and_context_keys() {
     assert!(h.query_by_label("You close the door.").is_none());
     assert_eq!(at(&h), start);
 }
+
+#[test]
+#[ignore = "requires EXP_SERVER and a Vulkan adapter"]
+fn vertical_input_and_rewind_use_the_servers_current_layer() {
+    let dir = crate::common::scratch("exp-levels");
+    let scenario = dir.join("levels.json");
+    let setup = serde_json::json!({
+        "session":"levels", "position":[2,1,100000],
+        "crowd":{"npcs":1,"monsters":0,"z":100000},
+        "district":{
+            "rows":["######","#_<__#","#____#","######"], "spawns":[[1,2,100000]],
+            "layers":[{"z":100001,"rows":["######","#_>+_#","#____#","######"]}]
+        }
+    });
+    std::fs::write(&scenario, serde_json::to_vec(&setup).unwrap()).unwrap();
+    let mut h = open_scenario(false, &scenario);
+    let initial = h.state().model.sidebar();
+    assert!(h.state().model.key_bound("<"));
+    key(&mut h, "<");
+    assert!(h.state().model.key_bound(">"));
+    assert!(h.state().model.key_bound("o"));
+    key(&mut h, "o");
+    h.get_by_label("You open the door.");
+    key(&mut h, ">");
+    assert!(h.state().model.key_bound("<"));
+    assert!(!h.state().model.key_bound("c"));
+    key(&mut h, "R");
+    assert_eq!(h.state().model.sidebar(), initial);
+}
+
+#[test]
+#[ignore = "requires EXP_SERVER, EXP_CENTER, EXP_ROOT and a Vulkan adapter"]
+fn center_palette_and_rollback() {
+    let mut h = open_scenario(true, &path("EXP_CENTER"));
+    let start = at(&h);
+    let initial = h.state().model.sidebar();
+    let cell = |h: &H| h.state().model.cell(h.state().model.player());
+    let before = cell(&h);
+    shot(&mut h, "center");
+    h.key_press(egui::Key::ArrowRight);
+    settle(&mut h);
+    assert_eq!(at(&h), start + Pos { x: 1, y: 0 });
+    key(&mut h, "R");
+    assert_eq!(at(&h), start);
+    assert_eq!(h.state().model.sidebar(), initial);
+    assert_eq!(cell(&h), before);
+}
