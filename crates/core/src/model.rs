@@ -387,6 +387,11 @@ pub trait GameModel {
     fn actions(&self) -> Vec<ActionEntry> {
         vec![]
     }
+    /// This binding controls only a client window or zoom. There is no second
+    /// engine screen to open from the window, and the palette uses the same control.
+    fn local_action(&self, _id: &str) -> bool {
+        false
+    }
     /// Runs the action with this id; false if it is not offered or the model is busy.
     fn invoke_action(&mut self, _id: &str) -> bool {
         false

@@ -63,7 +63,18 @@ impl<M: GameModel> App<M> {
         let kind = KeyWindow::Panel(panel).kind();
         let title = title(screen);
         let region = self.region.unwrap_or_else(|| ctx.content_rect());
-        let place = side(region, panel == PanelKind::Character, 1.0);
+        let local = self.model.local_action(action);
+        let mut place = side(region, panel == PanelKind::Character, 1.0);
+        if local
+            && let Place::Side { max, .. } = &mut place
+            && let Some(Component::List(list)) = &screen.root
+        {
+            // Leave the map exposed beneath a read-only list. Allow for the heading,
+            // title and window margins, and cap the initial height for larger lists.
+            let row = ctx.global_style().spacing.interact_size.y
+                + ctx.global_style().spacing.item_spacing.y;
+            max.y = max.y.min(row * (list.rows.len() as f32 + 4.0));
+        }
         let placement = Placement {
             class: Class::Side,
             place,
@@ -76,11 +87,17 @@ impl<M: GameModel> App<M> {
             closable: true,
             place: Some(place),
             movable: true,
-            width: placement.first_width(),
+            width: placement
+                .first_width()
+                .map(|w| if local { w.min(320.0) } else { w }),
             scrolls: false,
             ..self.window_spec(ctx, Some(&kind), &title)
         };
-        let offered = self.model.actions().into_iter().find(|a| a.id == action);
+        let offered = self
+            .model
+            .actions()
+            .into_iter()
+            .find(|a| a.id == action && !local);
         let mut out = vec![];
         let mut full = false;
         let shown = windows::show(ctx, spec, |ui| {

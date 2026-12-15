@@ -100,7 +100,17 @@ impl<M: GameModel> App<M> {
         match invoke {
             Some(id) => {
                 ctx.request_repaint();
-                self.model.invoke_action(&id);
+                if self.model.local_action(&id) {
+                    match id.as_str() {
+                        "zoom_in" => self.display.zoom_by(1),
+                        "zoom_out" => self.display.zoom_by(-1),
+                        _ => {
+                            self.toggle_panel(&id);
+                        }
+                    }
+                } else {
+                    self.model.invoke_action(&id);
+                }
             }
             None if !close => self.palette = Some(query),
             None => {}

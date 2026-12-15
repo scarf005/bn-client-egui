@@ -226,7 +226,7 @@ impl<M: GameModel> App<M> {
                                     }
                                     let grip = ui
                                         .scope(|ui| {
-                                            ui.set_max_width(
+                                            ui.set_width(
                                                 (ui.available_width() - button_w).max(0.0),
                                             );
                                             let label =

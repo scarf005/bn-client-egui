@@ -211,6 +211,13 @@ impl<M: GameModel> App<M> {
         }
         match window {
             KeyWindow::Panel(panel) => {
+                // Read-only panels have no list cursor or tabs. Keep navigation on the map.
+                if PANELS
+                    .iter()
+                    .any(|(kind, id)| *kind == panel && self.model.local_action(id))
+                {
+                    return false;
+                }
                 let (Some(focus), Some(screen)) =
                     (self.panels.get_mut(&panel), self.model.watched_panel(panel))
                 else {
