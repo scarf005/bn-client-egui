@@ -8,6 +8,8 @@ use std::io;
 pub(super) const MOVEMENT: &str = "movement";
 /// The screen of the menu of things to eat.
 pub(super) const CONSUME: &str = "consume";
+/// The screen of the menu that ends a game.
+pub(super) const GAME_OVER: &str = "game_over";
 /// The affordance that closes a menu without a choice.
 pub(super) const CANCEL: &str = "choices:cancel";
 /// The affordance that takes the row clicked or focused.

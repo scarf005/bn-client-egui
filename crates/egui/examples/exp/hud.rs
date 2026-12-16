@@ -206,7 +206,8 @@ fn status(ui: &mut Ui, frame: &Frame, colors: &Palette, wide: bool) {
     for row in &rows[skip..] {
         fields(row, if wide { WIDE_STEP } else { NARROW_STEP });
     }
-    for key in ["place", "xyz", "date", "time"] {
+    // The danger comes first, where a small window shows it without scrolling.
+    for key in ["danger", "place", "xyz", "date", "time"] {
         fields(&[key], 0);
     }
     if wide {
@@ -671,6 +672,29 @@ mod tests {
                 assert!(seen >= ROW, "{view:?} shows {seen} points of {text}");
             }
             assert!(view.1 * 2. <= view.0[0], "{view:?} leaves too little map");
+        }
+    }
+
+    #[test]
+    fn a_danger_is_in_sight_above_the_position() {
+        let mut threatened = readouts();
+        let value = "zombie  65/80 HP";
+        threatened["danger"] = json!({"label":"Threat","value":value,"state":"bad"});
+        for view in [HALF, NARROW, WIDE] {
+            let h = show(view, &threatened);
+            h.get_by_label(&format!("Threat: {value}"));
+            let runs_now = runs(&h, view);
+            let find = |runs: &[Run], text: &str| {
+                let run = runs.iter().find(|r| r.text == text).unwrap();
+                (run.rect.top(), run.cut(), run.clip.intersect(run.rect))
+            };
+            let (top, cut, seen) = find(&runs_now, value);
+            assert!(!cut && seen.height() >= ROW, "{view:?} shows {seen:?}");
+            let (place, ..) = find(&runs_now, "cabin_strange_roof");
+            assert_eq!(place, top + ROW, "{view:?}");
+            // Without a danger its row is not kept free.
+            let calm = show(view, &readouts());
+            assert_eq!(find(&runs(&calm, view), "cabin_strange_roof").0, top);
         }
     }
 

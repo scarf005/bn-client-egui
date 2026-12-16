@@ -81,6 +81,24 @@ struct Frame {
     movement: Option<choices::Choices>,
     /// The menu of things to eat, likewise.
     consume: Option<choices::Choices>,
+    /// The menu of a game that is over. It opens by itself.
+    game_over: Option<choices::Choices>,
+    /// By actor id, the look of each actor that is hostile to the player.
+    #[serde(default)]
+    threats: BTreeMap<u32, Threat>,
+}
+
+impl Frame {
+    fn sighting<'a>(&'a self, actor: &'a Actor) -> (&'a Actor, Option<&'a Threat>) {
+        (actor, self.threats.get(&actor.id))
+    }
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+struct Threat {
+    sprite: String,
+    symbol: char,
+    description: String,
 }
 
 #[derive(Deserialize)]
@@ -335,6 +353,7 @@ fn push(cell: &mut Cell, layer: Layer, desc: &str) {
 
 /// The game's `c_brown`, which its ASCII map paints every remembered square in.
 const REMEMBERED: Rgb = Rgb(97, 56, 28);
+const HOSTILE: Rgb = Rgb(255, 90, 80);
 
 impl Scene {
     fn index(&self, p: Pos) -> Option<usize> {
@@ -387,7 +406,7 @@ impl Scene {
             }
         };
         // A cell is reusable only at the same absolute position, with identical terrain,
-        // actor, palette and tile lookups. Rebuild player and dropped-item squares on both
+        // actor, threat, palette and tile lookups. Rebuild player and dropped-item squares on both
         // sides of a move, including a rewind. Only the preceding view is retained.
         let previous = previous.filter(|p| {
             p.frame.viewport.origin[2] == v.origin[2]
@@ -517,8 +536,9 @@ impl Scene {
                             !dynamic[here]
                                 && !old.dynamic[i]
                                 && old.terrain[i] == ch
-                                && old.actor_at[i].map(|k| &old.frame.viewport.actors[k])
-                                    == actor_at[here].map(|k| &v.actors[k])
+                                && old.actor_at[i]
+                                    .map(|k| old.frame.sighting(&old.frame.viewport.actors[k]))
+                                    == actor_at[here].map(|k| frame.sighting(&v.actors[k]))
                         }
                     }
                 {
@@ -611,14 +631,21 @@ impl Scene {
                 continue;
             }
             let cell = Arc::make_mut(&mut cells[i]);
-            let (id, glyph, color) = match actor.role.as_str() {
-                "Npc" => ("npc_male", '@', Rgb(98, 190, 240)),
-                _ => ("mon_dog", 'd', Rgb(205, 125, 88)),
+            let (_, threat) = frame.sighting(actor);
+            let (id, glyph, color) = match (threat, actor.role.as_str()) {
+                (Some(threat), _) => (threat.sprite.as_str(), threat.symbol, HOSTILE),
+                (None, "Npc") => ("npc_male", '@', Rgb(98, 190, 240)),
+                (None, _) => ("mon_dog", 'd', Rgb(205, 125, 88)),
             };
             let mut sprite = layer(id, glyph, color);
             sprite.creature = true;
-            push(cell, sprite, labels.get(&actor.role).unwrap_or(&actor.role));
-            if actor.role == "Npc" {
+            let desc = match threat {
+                Some(threat) => &threat.description,
+                None => labels.get(&actor.role).unwrap_or(&actor.role),
+            };
+            push(cell, sprite, desc);
+            cell.hostile = threat.is_some();
+            if threat.is_none() && actor.role == "Npc" {
                 // Cosmetic clothing variants only. They never enter the inventory.
                 let coat = ["hoodie", "jacket_light", "jacket_leather"][actor.id as usize % 3];
                 cell.layers
@@ -633,9 +660,10 @@ impl Scene {
             push(player, sprite, &labels["player"]);
             player.layers.extend(outfit);
         }
-        // The engine's own words for a square seen through an opening replace the ids and labels above.
+        // The engine's own words for a square seen through an opening replace the ids and labels above, but
+        // not its words for a threat there.
         for (&i, (below, _)) in &projected {
-            if visible[i] {
+            if visible[i] && !cells[i].hostile {
                 Arc::make_mut(&mut cells[i])
                     .desc
                     .clone_from(&below.description);
@@ -806,7 +834,7 @@ impl ExpGameModel {
                     }
                 }
             })?;
-        Ok(Self {
+        let mut model = Self {
             scene,
             tx,
             rx,
@@ -819,7 +847,9 @@ impl ExpGameModel {
             preview: None,
             asked: None,
             menu: Vec::new(),
-        })
+        };
+        model.announce_end();
+        Ok(model)
     }
 
     /// Whether a click on the map shows the route first instead of walking at once.
@@ -894,7 +924,21 @@ impl ExpGameModel {
         match self.menu.last()?.screen_id.as_str() {
             choices::MOVEMENT => self.scene.frame.movement.as_ref(),
             choices::CONSUME => self.scene.frame.consume.as_ref(),
+            choices::GAME_OVER => self.scene.frame.game_over.as_ref(),
             _ => None,
+        }
+    }
+
+    /// Opens the menu of a frame whose game is over. What was still to be done in that game is dropped.
+    fn announce_end(&mut self) {
+        let Some(end) = &self.scene.frame.game_over else {
+            return;
+        };
+        self.pending.clear();
+        self.preview = None;
+        match end.screens(choices::GAME_OVER) {
+            Ok(menu) => self.menu = menu,
+            Err(e) => self.say(e.to_string()),
         }
     }
 
@@ -955,6 +999,7 @@ impl GameModel for ExpGameModel {
             Ok(Update::Scene(scene)) => {
                 self.scene = scene;
                 self.log.clear();
+                self.announce_end();
             }
             Err(e) => {
                 self.stopped = true;
@@ -999,8 +1044,9 @@ impl GameModel for ExpGameModel {
             return true;
         }
         if self.busy && (self.key_bound(key) || self.menu_queued()) {
-            // Resolve deadlines and revisions against the next committed frame.
-            if self.pending.len() < 32 {
+            // Resolve deadlines and revisions against the next committed frame. A key pressed after the one
+            // that restarts a finished game is not meant for the new one.
+            if self.scene.frame.game_over.is_none() && self.pending.len() < 32 {
                 self.pending.push_back(key.to_owned());
             }
             return true;
@@ -1203,6 +1249,10 @@ mod tests {
     /// A wire frame of one row: a grate `A` over soil `B`, soil alone, and the player on floor `C`.
     /// The fields of `extra` are added or replace these.
     fn frame(extra: Value) -> Frame {
+        serde_json::from_str(&desktop(extra).to_string()).unwrap()
+    }
+
+    fn desktop(extra: Value) -> Value {
         let labels: BTreeMap<_, _> = [
             "inventory",
             "character",
@@ -1233,7 +1283,7 @@ mod tests {
         for (key, value) in extra.as_object().unwrap() {
             wire[key] = value.clone();
         }
-        serde_json::from_str(&wire.to_string()).unwrap()
+        wire
     }
 
     pub(super) fn scene(extra: Value, previous: Option<&Scene>) -> Scene {
@@ -1372,6 +1422,85 @@ mod tests {
         let cell = &scene.cells[1];
         assert_eq!((cell.glyph, cell.id.as_str()), ('#', "t_grate"));
         assert_eq!(cell.desc, "a grate far below");
+    }
+
+    /// A dog on the grate and a resident on the soil, with these threats among them.
+    fn met(threats: Value) -> Value {
+        let mut extra = mapped();
+        extra["viewport"] = json!({"origin":[0, 0, 0],"rows":["ABC"],"inventory":null,
+            "palette":{"A":"t_grate","B":"t_soil","C":"t_floor"},
+            "actors":[{"id":2,"role":"Dog","position":[0, 0, 0]},
+                {"id":3,"role":"Npc","position":[1, 0, 0]}]});
+        extra["threats"] = threats;
+        extra
+    }
+
+    fn zombie(description: &str) -> Value {
+        json!({"sprite":"mon_zombie","symbol":"Z","description":description})
+    }
+
+    #[test]
+    fn a_threat_has_the_look_and_words_of_the_engine() {
+        let mut older = met(Value::Null);
+        older.as_object_mut().unwrap().remove("threats");
+        let plain = scene(older, None);
+        assert!(plain.cells.iter().all(|c| !c.hostile));
+        assert_eq!(plain.cells, scene(met(json!({})), None).cells);
+
+        let threatened = scene(met(json!({"2":zombie("zombie  65/80 HP")})), None);
+        let cell = &threatened.cells[0];
+        assert_eq!((cell.glyph, cell.id.as_str()), ('Z', "mon_zombie"));
+        assert_eq!(cell.desc, "zombie  65/80 HP");
+        assert!(cell.hostile && cell.color == HOSTILE);
+        let sprite = cell.layers.last().unwrap();
+        assert!(sprite.creature && sprite.id == "mon_zombie");
+        assert_eq!(threatened.cells[1..], plain.cells[1..], "the others");
+
+        // No clothes of a resident are drawn over the sprite.
+        let threatened = scene(met(json!({"3":zombie("zombie")})), None);
+        let ids: Vec<_> = threatened.cells[1].layers.iter().map(|l| &l.id).collect();
+        assert_eq!(ids, ["t_soil", "mon_zombie"]);
+    }
+
+    #[test]
+    fn a_still_threat_is_redrawn_when_its_facts_change() {
+        let mut old = scene(met(json!({})), None);
+        let hurt = || json!({"2":zombie("zombie  10/80 HP")});
+        let mut other = hurt();
+        other["2"]["sprite"] = json!("mon_zombie_fat");
+        for (n, (threats, shared)) in [
+            (json!({"2":zombie("zombie  65/80 HP")}), false),
+            (hurt(), false),
+            (hurt(), true),
+            (other, false),
+            (json!({}), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let next = scene(met(threats.clone()), Some(&old));
+            assert_eq!(next.cells, scene(met(threats), None).cells, "frame {n}");
+            let same = |i: usize| Arc::ptr_eq(&old.cells[i], &next.cells[i]);
+            assert_eq!((same(0), same(1)), (shared, true), "frame {n}");
+            old = next;
+        }
+    }
+
+    #[test]
+    fn a_threat_shows_only_in_sight() {
+        let mut extra = met(json!({"2":zombie("zombie"),"4":zombie("zombie  9/80 HP")}));
+        extra["viewport"]["actors"].as_array_mut().unwrap().pop();
+        extra["vision"] = json!({"visible":["011"],"below":[lower()]});
+        let seen = scene(extra.clone(), None);
+        let hidden = &seen.cells[0];
+        assert!(hidden.layers.is_empty() && hidden.desc.is_empty() && !hidden.hostile);
+        let below = &seen.cells[1];
+        assert_eq!((below.glyph, below.depth, below.hostile), ('Z', 2, true));
+        assert_eq!(below.desc, "zombie  9/80 HP");
+
+        extra["vision"]["visible"] = json!(["001"]);
+        let gone = scene(extra, Some(&seen));
+        assert!(gone.cells[1].layers.is_empty() && !gone.cells[1].hostile);
     }
 
     #[test]
@@ -1920,6 +2049,31 @@ mod tests {
             Arc::new(scene(extra, None))
         }
 
+        /// The same view after the game is lost.
+        fn over(revision: u64) -> Value {
+            let mut extra = Self::wire(revision);
+            let keys = ["r", "R"];
+            extra["bindings"] =
+                json!([{"id":"restart","name":"Play again","keys":keys,"action":restart()}]);
+            extra["game_over"] = json!({"prompt":"You died.  2 kills","selected":"restart",
+                "entries":[{"id":"restart","name":"Play again","keys":keys,"action":restart()}]});
+            extra
+        }
+
+        fn ended(revision: u64) -> Arc<Scene> {
+            Arc::new(scene(Self::over(revision), None))
+        }
+
+        /// A bench whose player dies of the first step.
+        fn dying() -> Self {
+            let mut bench = Self::new(true);
+            assert!(bench.model.press("l"));
+            assert_eq!(bench.sent(), [step(1)]);
+            bench.answer(Update::Scene(Self::ended(2)));
+            assert!(bench.model.ending() && !bench.model.busy());
+            bench
+        }
+
         /// A bench whose frame has both menus.
         fn with_menu() -> Self {
             let mut bench = Self::new(true);
@@ -2369,6 +2523,204 @@ mod tests {
             assert!(bench.model.invoke_action("eat") && bench.model.screens().is_empty());
             assert_eq!(bench.sent(), [submitted(3, ration())]);
         }
+    }
+
+    fn restart() -> Value {
+        json!({"kind":"Restart"})
+    }
+
+    impl ExpGameModel {
+        /// Whether the dialog of a finished game is open.
+        fn ending(&self) -> bool {
+            let top = self.screens().last();
+            top.is_some_and(|s| s.screen_id == choices::GAME_OVER)
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_game_drops_what_was_queued_for_it() {
+        let mut bench = Bench::new(true);
+        bench.model.travel(NEAR);
+        for _ in 0..3 {
+            assert!(bench.model.press("l"));
+        }
+        assert_eq!(bench.sent(), [question(NEAR), step(1)]);
+        bench.reply(straight(NEAR));
+        bench.answer(Update::Scene(Bench::ended(2)));
+        assert!(bench.model.ending() && !bench.model.busy());
+        assert!(bench.model.pending.is_empty() && bench.model.route().is_empty());
+
+        // The dialog leaves nothing to the map below it.
+        assert!(bench.model.press("l"));
+        bench.model.travel(NEAR);
+        assert!(bench.model.ending() && bench.sent().is_empty());
+    }
+
+    #[test]
+    fn a_choice_restarts_the_game_once() {
+        type Choose = fn(&mut ExpGameModel);
+        let choices: [Choose; 3] = [
+            |model| assert!(model.press("r")),
+            |model| assert!(model.press("R")),
+            |model| assert!(choose(model, "restart").is_ok()),
+        ];
+        for restart_by in choices {
+            let mut bench = Bench::dying();
+            restart_by(&mut bench.model);
+            assert!(bench.model.busy() && bench.model.screens().is_empty());
+            // The key is bound on the map too, but the restart is already on its way.
+            assert!(bench.model.press("r") && bench.model.pending.is_empty());
+            let late = bench
+                .model
+                .invoke_affordance("restart", InvokeArgs::default());
+            assert!(matches!(late, Err(InvokeError::NoScreen)));
+            assert_eq!(bench.sent(), [submitted(2, restart())]);
+
+            bench.answer(Update::Scene(Bench::view(3)));
+            assert!(!bench.model.busy() && bench.model.screens().is_empty());
+            assert!(bench.sent().is_empty());
+            assert!(bench.model.press("l"));
+            assert_eq!(bench.sent(), [step(3)]);
+            // The next game ends with a dialog of its own.
+            bench.answer(Update::Scene(Bench::ended(4)));
+            assert!(bench.model.ending());
+        }
+    }
+
+    #[test]
+    fn a_dismissed_end_leaves_the_map_and_the_restart_key() {
+        let mut bench = Bench::dying();
+        assert!(bench.model.press("ESC"));
+        assert!(bench.model.screens().is_empty() && bench.sent().is_empty());
+        assert_eq!(bench.model.scene.frame.revision, 2);
+        bench.model.poll();
+        assert!(bench.model.screens().is_empty(), "it stays closed");
+        assert!(!bench.model.press("l"));
+        assert!(bench.model.press("r") && bench.model.press("r"));
+        assert_eq!(bench.sent(), [submitted(2, restart())]);
+        bench.answer(Update::Rejected("Not yet.".into()));
+        assert_eq!(bench.model.messages(), ["Not yet."]);
+        assert!(!bench.model.busy() && bench.sent().is_empty());
+        assert!(bench.model.invoke_action("restart"));
+        assert_eq!(bench.sent(), [submitted(2, restart())]);
+    }
+
+    #[test]
+    fn a_server_lost_at_the_restart_leaves_no_dialog() {
+        let mut bench = Bench::dying();
+        assert!(bench.model.press("r"));
+        assert_eq!(bench.sent(), [submitted(2, restart())]);
+        assert!(bench.replies.send(Err(io::Error::other("gone"))).is_ok());
+        bench.model.poll();
+        assert_eq!(bench.model.messages(), ["gone"]);
+        assert!(bench.model.screens().is_empty() && !bench.model.busy());
+        assert!(!bench.model.press("r") && !bench.model.invoke_action("restart"));
+        assert!(bench.model.screens().is_empty() && bench.sent().is_empty());
+    }
+
+    /// Shows `view` until a command, then `next`.
+    #[cfg(unix)]
+    const SERVER: &str = r#"#!/bin/sh
+dir=${0%/*}
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$dir/requests"
+    case $line in
+        *'"op":"Hello"'*) echo '{"version":1}' ;;
+        *'"op":"Query"'*) echo '{"state":{}}' ;;
+        *'"op":"Desktop"'*) cat "$dir/view" ;;
+        *) mv "$dir/next" "$dir/view"; echo '{"status":"Completed"}' ;;
+    esac
+done
+"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_of_a_lost_game_opens_with_its_end() {
+        use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let name = format!("exp-game-over-{}", std::process::id());
+        let dir = Scratch(std::env::temp_dir().join(name));
+        fs::create_dir(&dir.0).unwrap();
+        let path = |name: &str| dir.0.join(name);
+        for (name, extra) in [("view", Bench::over(1)), ("next", Bench::wire(2))] {
+            let reply = json!({"frame":desktop(extra)});
+            fs::write(path(name), format!("{reply}\n")).unwrap();
+        }
+        fs::write(path("server"), SERVER).unwrap();
+        fs::set_permissions(path("server"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut model = ExpGameModel::connect(&path("server"), &path("unused"), None).unwrap();
+        let (tx, woken) = mpsc::channel();
+        model.set_waker(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        assert!(model.ending() && !model.busy());
+        assert!(model.press("r") && model.screens().is_empty());
+        while model.busy() {
+            woken.recv_timeout(Duration::from_secs(60)).unwrap();
+            model.poll();
+        }
+        assert!(model.messages().is_empty(), "{:?}", model.messages());
+        assert_eq!(model.scene.frame.revision, 2);
+        assert!(model.screens().is_empty());
+        let requests = fs::read_to_string(path("requests")).unwrap();
+        let sent = requests.lines().filter(|l| l.contains("\"Submit\""));
+        let actions: Vec<_> = sent
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["action"].clone())
+            .collect();
+        assert_eq!(actions, [restart()]);
+    }
+
+    #[test]
+    fn the_end_dialog_opens_over_the_map_and_takes_return_and_its_key() {
+        use egui::{Event, Key};
+        use egui_kittest::{Harness, kittest::Queryable};
+        let Bench {
+            model,
+            requests,
+            replies,
+        } = Bench::dying();
+        let mut configured = false;
+        let mut h = Harness::builder().with_size([1280., 880.]).build_ui_state(
+            move |ui, app: &mut bn_client_egui::App<ExpGameModel>| {
+                if !std::mem::replace(&mut configured, true) {
+                    configure(ui.ctx(), None);
+                }
+                app.show(ui);
+            },
+            app(model),
+        );
+        let sent = || -> Vec<Value> { requests.try_iter().map(|(request, _)| request).collect() };
+        let prompt = "You died.  2 kills";
+        h.run_steps(3);
+        assert!(h.query_all_by_label(prompt).next().is_some());
+        assert!(sent().is_empty());
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+        assert_eq!(sent(), [submitted(2, restart())]);
+        assert!(replies.send(Ok(Update::Scene(Bench::view(3)))).is_ok());
+        h.run_steps(3);
+        assert!(h.query_all_by_label(prompt).next().is_none());
+
+        // The next game is lost by a step. Its dialog is closed first and the map takes the key.
+        h.event(Event::Text("l".into()));
+        h.run_steps(3);
+        assert_eq!(sent(), [step(3)]);
+        assert!(replies.send(Ok(Update::Scene(Bench::ended(4)))).is_ok());
+        h.run_steps(3);
+        assert!(h.query_all_by_label(prompt).next().is_some());
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        assert!(h.query_all_by_label(prompt).next().is_none());
+        assert!(sent().is_empty());
+        h.event(Event::Text("R".into()));
+        h.run_steps(3);
+        assert_eq!(sent(), [submitted(4, restart())]);
     }
 
     #[test]
