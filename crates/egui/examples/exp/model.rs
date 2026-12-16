@@ -1,6 +1,8 @@
 //! The only place the example knows the server's wire format.
 #[path = "hud.rs"]
 mod hud;
+#[path = "movement.rs"]
+mod movement;
 pub fn app(model: ExpGameModel) -> bn_client_egui::App<ExpGameModel> {
     bn_client_egui::App::new(model)
         .with_game_layout(hud::layout())
@@ -10,8 +12,9 @@ pub fn app(model: ExpGameModel) -> bn_client_egui::App<ExpGameModel> {
 use bn_client_core::sidebar::{Line, Span};
 use bn_client_egui::{
     ActionEntry, Cell, GameModel, Layer, Pos, Rgb, fonts,
+    interaction::InvokeError,
     kit::tokens,
-    protocol::{ItemList, ItemListId, PanelKind, Screen, Text, TileAction},
+    protocol::{InvokeArgs, ItemList, ItemListId, PanelKind, Screen, Text, TileAction},
     transport::Waker,
 };
 use eframe::egui;
@@ -74,6 +77,8 @@ struct Frame {
     #[serde(default)]
     tile_symbols: BTreeMap<char, char>,
     labels: BTreeMap<String, String>,
+    /// The menu of movement modes. Without it the client has none to open.
+    movement: Option<movement::Movement>,
 }
 
 #[derive(Deserialize)]
@@ -696,6 +701,9 @@ pub struct ExpGameModel {
     preview: Option<Preview>,
     /// The target the server is finding a route to. It may no longer be the previewed one.
     asked: Option<[i32; 3]>,
+    /// The screens of the open movement mode menu, or nothing. They are built when it opens, which is only
+    /// between commands, and no command is sent before it closes, so they always show the current frame's menu.
+    menu: Vec<Screen>,
 }
 
 /// How to start the server. Only the command line supplies it, never a file.
@@ -808,6 +816,7 @@ impl ExpGameModel {
             preview_route: false,
             preview: None,
             asked: None,
+            menu: Vec::new(),
         })
     }
 
@@ -859,7 +868,27 @@ impl ExpGameModel {
         }
     }
 
+    fn binding(&self, key: &str) -> Option<&Binding> {
+        let mut bindings = self.scene.frame.bindings.iter();
+        bindings.find(|b| b.keys.iter().any(|k| k == key))
+    }
+
+    /// The movement mode menu, if the binding with this id opens it. That is no command.
+    fn opened_by(&self, id: &str) -> Option<&movement::Movement> {
+        let movement = self.scene.frame.movement.as_ref();
+        movement.filter(|_| id == movement::OPENER)
+    }
+
+    /// Whether a key waiting for the command in flight opens the menu, so a later one may be for the menu.
+    fn menu_queued(&self) -> bool {
+        let mut waiting = self.pending.iter().filter_map(|key| self.binding(key));
+        waiting.any(|b| self.opened_by(&b.id).is_some())
+    }
+
     fn submit(&mut self, action: Value) -> bool {
+        if !self.menu.is_empty() {
+            return false;
+        }
         // Whatever the command does, the route was found before it.
         self.preview = None;
         if self.busy || self.stopped {
@@ -912,6 +941,7 @@ impl GameModel for ExpGameModel {
                 self.stopped = true;
                 self.preview = None;
                 self.asked = None;
+                self.menu.clear();
                 self.say(e.to_string());
             }
         }
@@ -937,39 +967,52 @@ impl GameModel for ExpGameModel {
             .collect()
     }
     fn press(&mut self, key: &str) -> bool {
-        if self.busy && self.key_bound(key) {
+        if !self.menu.is_empty() {
+            // Typed in the frame that opened the menu, or queued after its opener. The dialog takes all others.
+            // A key the menu has no use for is dropped, whatever it is bound to on the map.
+            let movement = self.scene.frame.movement.as_ref();
+            let id = match key {
+                "ESC" => Some(movement::CANCEL),
+                _ => movement.and_then(|m| m.entry_for_key(key)),
+            };
+            if let Some(id) = id.map(str::to_owned) {
+                let _ = self.invoke_affordance(&id, InvokeArgs::default());
+            }
+            return true;
+        }
+        if self.busy && (self.key_bound(key) || self.menu_queued()) {
             // Resolve deadlines and revisions against the next committed frame.
             if self.pending.len() < 32 {
                 self.pending.push_back(key.to_owned());
             }
             return true;
         }
-        let Some(b) = self
-            .scene
-            .frame
-            .bindings
-            .iter()
-            .find(|b| b.keys.iter().any(|k| k == key))
-        else {
+        let Some(b) = self.binding(key) else {
             return false;
         };
         self.invoke_action(&b.id.clone())
     }
     fn key_bound(&self, key: &str) -> bool {
-        self.scene
-            .frame
-            .bindings
-            .iter()
-            .any(|b| b.keys.iter().any(|k| k == key))
+        self.binding(key).is_some()
     }
     fn local_action(&self, id: &str) -> bool {
         self.scene
             .frame
             .bindings
             .iter()
-            .any(|b| b.id == id && b.action.is_none())
+            .any(|b| b.id == id && b.action.is_none() && self.opened_by(id).is_none())
     }
     fn invoke_action(&mut self, id: &str) -> bool {
+        if let Some(movement) = self.opened_by(id) {
+            if self.busy || self.stopped {
+                return false;
+            }
+            match movement.screens() {
+                Ok(menu) => self.menu = menu,
+                Err(e) => self.say(e.to_string()),
+            }
+            return !self.menu.is_empty();
+        }
         self.scene
             .frame
             .bindings
@@ -978,12 +1021,36 @@ impl GameModel for ExpGameModel {
             .and_then(|b| b.action.clone())
             .is_some_and(|a| self.submit(a))
     }
+    fn screens(&self) -> &[Screen] {
+        &self.menu
+    }
+    fn invoke_affordance(&mut self, id: &str, args: InvokeArgs) -> Result<(), InvokeError> {
+        if self.menu.is_empty() {
+            return Err(InvokeError::NoScreen);
+        }
+        // A key names the entry itself, a click or Return its row.
+        let id = args.row.as_deref().unwrap_or(id);
+        let movement = self.scene.frame.movement.as_ref();
+        let action = movement.and_then(|m| m.action(id)).cloned();
+        if action.is_none() && id != movement::CANCEL {
+            return Err(InvokeError::Unknown(id.to_owned()));
+        }
+        self.menu.clear();
+        // A click closes the menu after it was drawn.
+        (self.wake)();
+        if let Some(action) = action
+            && !self.submit(action)
+        {
+            return Err(InvokeError::Busy);
+        }
+        Ok(())
+    }
     fn aim(&mut self, _at: Pos, click: bool) -> bool {
         // A click during a command is ignored here, so the map keeps marking the square already sent.
         click && self.busy
     }
     fn travel(&mut self, at: Pos) {
-        if self.scene.index(at).is_none() {
+        if !self.menu.is_empty() || self.scene.index(at).is_none() {
             return;
         }
         // The frame's origin is absolute and may be negative. The view shows its level only.
@@ -1011,8 +1078,8 @@ impl GameModel for ExpGameModel {
     }
     fn tile_actions(&mut self, _at: Pos) -> Option<Vec<TileAction>> {
         // The server lists no actions, so the right click opens no menu and only clears the preview. The map
-        // has read the route of this frame by then.
-        if self.preview.take().is_some() {
+        // has read the route of this frame by then. Under the open movement mode menu it does nothing.
+        if self.menu.is_empty() && self.preview.take().is_some() {
             (self.wake)();
         }
         Some(Vec::new())
@@ -1795,6 +1862,7 @@ mod tests {
                 preview_route,
                 preview: None,
                 asked: None,
+                menu: Vec::new(),
             };
             Self {
                 model,
@@ -1803,13 +1871,47 @@ mod tests {
             }
         }
 
-        fn view(revision: u64) -> Arc<Scene> {
-            let extra = json!({"revision":revision,"position":[7, -3, -1],
+        fn wire(revision: u64) -> Value {
+            json!({"revision":revision,"position":[7, -3, -1],
                 "viewport":{"origin":[5, -3, -1],"rows":["ABC"],"actors":[],"inventory":null,
                     "palette":{"A":"t_grate","B":"t_soil","C":"t_floor"}},
                 "bindings":[{"id":"RIGHT","name":"East","keys":["l"],
-                    "action":{"kind":"Move","delta":[1, 0, 0]}}]});
+                    "action":{"kind":"Move","delta":[1, 0, 0]}}]})
+        }
+
+        fn view(revision: u64) -> Arc<Scene> {
+            Arc::new(scene(Self::wire(revision), None))
+        }
+
+        /// The same view with the movement mode menu. The map binds `c` too, for something else.
+        fn offering(revision: u64) -> Arc<Scene> {
+            let mut extra = Self::wire(revision);
+            extra["bindings"].as_array_mut().unwrap().extend([
+                json!({"id":"close","name":"Close","keys":["c"],"action":{"kind":"Close"}}),
+                json!({"id":"open_movement","name":"Movement Mode Menu","keys":["\""],"action":null}),
+            ]);
+            extra["movement"] = json!({"prompt":"Change to which movement mode?","selected":"walk",
+                "entries":[
+                    {"id":"run","name":"Run","keys":["r"],"action":set("Run")},
+                    {"id":"walk","name":"Walk","keys":["w"],"action":set("Walk")},
+                    {"id":"crouch","name":"Crouch","keys":["c"],"action":set("Crouch")},
+                    {"id":"prone","name":"Prone","keys":["p"],"action":set("Prone")},
+                    {"id":"cycle_move","name":"Cycle move mode","keys":["\""],"action":cycle()}]});
             Arc::new(scene(extra, None))
+        }
+
+        /// A bench whose frame has the menu.
+        fn with_menu() -> Self {
+            let mut bench = Self::new(true);
+            bench.model.scene = Self::offering(1);
+            bench
+        }
+
+        /// Presses the opener, which sends nothing.
+        fn open_menu(&mut self) {
+            assert!(self.model.press("\""));
+            assert_eq!(self.model.screens().len(), 2);
+            assert!(!self.model.busy() && self.sent().is_empty());
         }
 
         /// What the worker was sent since the last call.
@@ -2028,6 +2130,188 @@ mod tests {
         bench.model.travel(Pos { x: 3, y: 0 });
         assert_eq!(bench.sent(), [question(FAR)]);
         assert_eq!(bench.model.route(), [NEAR, FAR]);
+    }
+
+    fn set(mode: &str) -> Value {
+        json!({"kind":"SetMovement","mode":mode})
+    }
+
+    fn cycle() -> Value {
+        json!({"kind":"CycleMovement"})
+    }
+
+    #[test]
+    fn a_movement_key_submits_the_action_of_its_entry() {
+        let mut bench = Bench::with_menu();
+        let keys = [
+            ("r", set("Run")),
+            ("w", set("Walk")),
+            ("c", set("Crouch")),
+            ("p", set("Prone")),
+            ("\"", cycle()),
+        ];
+        for (revision, (key, action)) in (1..).zip(keys) {
+            bench.open_menu();
+            assert!(bench.model.press(key));
+            assert!(bench.model.screens().is_empty() && bench.model.busy());
+            assert_eq!(bench.sent(), [submitted(revision, action)], "{key}");
+            bench.answer(Update::Scene(Bench::offering(revision + 1)));
+        }
+        // Outside the menu the key is the map's again.
+        assert!(bench.model.press("c"));
+        assert_eq!(bench.sent(), [submitted(6, json!({"kind":"Close"}))]);
+    }
+
+    #[test]
+    fn an_open_movement_menu_keeps_the_map_still() {
+        let mut bench = Bench::with_menu();
+        bench.preview(NEAR);
+        bench.open_menu();
+        assert!(bench.model.press("l") && bench.model.press("RETURN"));
+        assert!(!bench.model.invoke_action("RIGHT"));
+        bench.model.travel(NEAR);
+        bench.model.travel(FAR);
+        bench.model.tile_actions(FAR);
+        bench.model.pick_up("stone");
+        bench.model.drop_item("stone");
+        let unknown = bench
+            .model
+            .invoke_affordance("sprint", InvokeArgs::default());
+        assert!(matches!(unknown, Err(InvokeError::Unknown(_))));
+        assert_eq!(bench.model.screens().len(), 2);
+
+        assert!(bench.model.press("ESC"));
+        assert!(bench.model.screens().is_empty() && !bench.model.busy());
+        assert!(bench.sent().is_empty());
+        assert_eq!(bench.model.route(), [NEAR], "nothing happened to it");
+        let late = bench.model.invoke_affordance("run", InvokeArgs::default());
+        assert!(matches!(late, Err(InvokeError::NoScreen)));
+        bench.model.travel(NEAR);
+        assert_eq!(bench.sent(), [walk(1, NEAR)]);
+    }
+
+    #[test]
+    fn movement_keys_wait_for_the_command_in_flight() {
+        let mut bench = Bench::with_menu();
+        // `r` is bound only in the menu that the key before it will open.
+        assert!(bench.model.press("l") && !bench.model.press("r"));
+        for key in ["\"", "ESC", "\"", "r", "c"] {
+            assert!(bench.model.press(key), "{key}");
+        }
+        assert!(bench.model.screens().is_empty());
+        assert!(!bench.model.invoke_action("open_movement"));
+        assert_eq!(bench.sent(), [step(1)]);
+        bench.answer(Update::Scene(Bench::offering(2)));
+        assert_eq!(bench.sent(), [submitted(2, set("Run"))]);
+        bench.answer(Update::Rejected("Too tired.".into()));
+        assert_eq!(bench.model.messages(), ["Too tired."]);
+        assert_eq!(bench.sent(), [submitted(2, json!({"kind":"Close"}))]);
+    }
+
+    #[test]
+    fn a_lost_server_closes_the_movement_menu() {
+        let mut bench = Bench::with_menu();
+        bench.model.travel(NEAR);
+        assert_eq!(bench.sent(), [question(NEAR)]);
+        bench.open_menu();
+        assert!(bench.replies.send(Err(io::Error::other("gone"))).is_ok());
+        bench.model.poll();
+        assert!(bench.model.screens().is_empty());
+        assert!(!bench.model.press("\"") && bench.model.screens().is_empty());
+    }
+
+    #[test]
+    fn a_frame_without_the_movement_menu_opens_none() {
+        let mut bench = Bench::new(true);
+        assert!(!bench.model.press("\"") && !bench.model.invoke_action("open_movement"));
+        let mut extra = Bench::wire(1);
+        extra["bindings"] = json!([{"id":"open_movement","name":"Movement Mode Menu",
+            "keys":["\""],"action":null}]);
+        bench.model.scene = Arc::new(scene(extra, None));
+        assert!(!bench.model.press("\"") && bench.model.local_action("open_movement"));
+        assert!(bench.model.screens().is_empty() && bench.sent().is_empty());
+    }
+
+    #[test]
+    fn the_movement_dialog_takes_keys_clicks_and_the_palette() {
+        use egui::{Event, Key, Modifiers};
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
+        let Bench {
+            model,
+            requests,
+            replies,
+        } = Bench::with_menu();
+        let mut configured = false;
+        let mut h = Harness::builder().with_size([1280., 880.]).build_ui_state(
+            move |ui, app: &mut bn_client_egui::App<ExpGameModel>| {
+                if !std::mem::replace(&mut configured, true) {
+                    configure(ui.ctx(), None);
+                }
+                app.show(ui);
+            },
+            app(model),
+        );
+        h.run_steps(3);
+        let sent = || -> Vec<Value> { requests.try_iter().map(|(request, _)| request).collect() };
+
+        h.event(Event::Text("\"".into()));
+        h.run_steps(3);
+        let prompt = "Change to which movement mode?";
+        assert!(h.query_all_by_label(prompt).next().is_some());
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        assert!(h.query_all_by_label(prompt).next().is_none());
+        assert!(sent().is_empty());
+
+        // Walk has the focus first. Crouch is below it.
+        h.event(Event::Text("\"".into()));
+        h.run_steps(3);
+        h.key_press(Key::ArrowDown);
+        h.run_steps(3);
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+        assert_eq!(sent(), [submitted(1, set("Crouch"))]);
+        assert!(replies.send(Ok(Update::Scene(Bench::offering(2)))).is_ok());
+        h.run_steps(3);
+
+        h.key_press_modifiers(Modifiers::COMMAND, Key::P);
+        h.run_steps(3);
+        h.get_by_label("Movement Mode Menu (\")").click();
+        h.run_steps(3);
+        assert_eq!(h.state().model.screens().len(), 2);
+        assert!(sent().is_empty());
+        // A new dialog is laid out unseen and disabled, then takes the height of its rows, which moves them.
+        // The click is aimed once the row can take one and stays where it is.
+        let mut last = None;
+        let settled = (0..20).any(|_| {
+            let row = h.get_by_label("Prone");
+            let at = (!row.accesskit_node().is_disabled()).then(|| row.rect());
+            let still = at.is_some() && at == last;
+            last = at;
+            if !still {
+                h.run_steps(1);
+            }
+            still
+        });
+        assert!(settled, "the dialog never came to rest");
+        assert!(sent().is_empty());
+        // One press and release.
+        h.get_by_label("Prone").click();
+        h.run_steps(3);
+        assert_eq!(sent(), [submitted(2, set("Prone"))]);
+        assert!(h.state().model.screens().is_empty());
+        assert!(replies.send(Ok(Update::Scene(Bench::offering(3)))).is_ok());
+        h.run_steps(3);
+
+        // The map's own `c` stays out of the dialog.
+        h.event(Event::Text("\"".into()));
+        h.run_steps(3);
+        h.event(Event::Text("c".into()));
+        h.run_steps(3);
+        assert_eq!(sent(), [submitted(3, set("Crouch"))]);
     }
 
     #[test]

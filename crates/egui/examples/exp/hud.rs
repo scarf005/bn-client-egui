@@ -575,6 +575,7 @@ mod tests {
             preview_route: false,
             preview: None,
             asked: None,
+            menu: Vec::new(),
         }
     }
 
