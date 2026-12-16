@@ -117,6 +117,24 @@ fn the_map_editors_selection_fills_each_selected_square_and_no_other() {
 }
 
 #[test]
+fn a_screen_with_its_cursor_on_the_map_keeps_the_tooltip_of_the_hovered_square() {
+    let (mut h, script) = harness();
+    let tooltip = |h: &H| {
+        let shown = h.ctx.memory(|m| m.areas().visible_layer_ids());
+        shown.iter().any(|l| l.order == egui::Order::Tooltip)
+    };
+    h.hover_at(corner(&h, (0, 0), (0.5, 0.5)));
+    h.run_steps(4);
+    assert!(tooltip(&h), "the tooltip shows on the map");
+    script.push(editor(41, json!([]), &[]));
+    h.run_steps(4);
+    assert!(h.state().model.focus().is_some());
+    h.hover_at(corner(&h, (0, 0), (0.6, 0.6)));
+    h.run_steps(4);
+    assert!(tooltip(&h), "and under the cursor of the screen");
+}
+
+#[test]
 fn the_mapgen_border_is_outlined_and_the_stamp_cornered_under_the_mapgen_list() {
     let (mut h, script) = harness();
     let marks = json!([

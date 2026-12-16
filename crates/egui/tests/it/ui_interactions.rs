@@ -294,7 +294,11 @@ fn the_cell_tooltip_does_not_hang_over_a_dialog() {
     h.hover_at(over);
     h.run_steps(3);
     assert_eq!(named(&h), rows + 1, "the tooltip shows without a dialog");
-    script.push(popup_over_map(41));
+    // The session's own map stays under the popup: without its item lists the ground row would go too.
+    let mut popup = popup_over_map(41);
+    popup["params"]["events"][0]["changes"]["interaction"]["stack"][0] =
+        fixture("subscribe_result")["result"]["interaction"]["stack"][0].clone();
+    script.push(popup);
     h.run_steps(4);
     h.hover_at(over + egui::vec2(1.0, 1.0));
     h.run_steps(3);

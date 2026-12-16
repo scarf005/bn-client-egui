@@ -2498,6 +2498,58 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_hides_the_tooltip_of_a_square_beside_it() {
+        use egui::{Event, Key, Order, pos2};
+        use egui_kittest::{Harness, kittest::Queryable};
+        type H<'a> = Harness<'a, bn_client_egui::App<ExpGameModel>>;
+        /// Whether a layer of this order is drawn. A tooltip without text has one too.
+        fn draws(h: &H, order: Order) -> bool {
+            let shown = h.ctx.memory(|m| m.areas().visible_layer_ids());
+            shown.iter().any(|layer| layer.order == order)
+        }
+        // Soil all over a small window, with the player in the middle.
+        let mut wire = Bench::wire(1);
+        wire["viewport"]["rows"] = json!(vec!["B".repeat(41); 41]);
+        wire["position"] = json!([25, 17, -1]);
+        wire["bindings"] = json!([{"id":"eat","name":"Consume item","keys":["E"],"action":null}]);
+        wire["consume"] = meals();
+        let mut bench = Bench::new(false);
+        bench.model.scene = Arc::new(scene(wire, None));
+        let mut configured = false;
+        let mut h: H = Harness::builder().with_size([480., 320.]).build_ui_state(
+            move |ui, app: &mut bn_client_egui::App<ExpGameModel>| {
+                if !std::mem::replace(&mut configured, true) {
+                    configure(ui.ctx(), None);
+                }
+                app.show(ui);
+            },
+            app(bench.model),
+        );
+        h.run_steps(3);
+        h.hover_at(pos2(12., 12.));
+        h.run_steps(4);
+        assert!(draws(&h, Order::Tooltip) && h.query_by_label("t_soil").is_some());
+
+        h.event(Event::Text("E".into()));
+        h.run_steps(2);
+        // The pointer rests, then moves to another point of the map that the dialog leaves free.
+        for at in [pos2(12., 12.), pos2(40., 14.)] {
+            h.hover_at(at);
+            for _ in 0..6 {
+                h.run_steps(1);
+                let under = h.ctx.layer_id_at(at).unwrap();
+                assert!(draws(&h, Order::Middle) && under.order == Order::Background);
+                assert!(!draws(&h, Order::Tooltip), "a tooltip at {at:?}");
+            }
+        }
+
+        h.key_press(Key::Escape);
+        h.run_steps(4);
+        assert!(h.state().model.screens().is_empty());
+        assert!(draws(&h, Order::Tooltip) && h.query_by_label("t_soil").is_some());
+    }
+
+    #[test]
     fn only_a_whole_route_to_the_target_is_read() {
         let read = |reply: Value| read_route(reply.to_string().as_bytes(), &json!([2, -1, 0]));
         let steps = vec![[1, 0, 0], [2, -1, 0]];

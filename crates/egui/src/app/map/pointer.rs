@@ -2,6 +2,7 @@
 //! tooltip of the square under the pointer and its right-click menu.
 
 use super::*;
+use bn_client_core::interaction;
 
 /// The widest a square's tooltip text gets before its lines wrap; the tooltip's frame adds its margins.
 const TOOLTIP_WIDTH: f32 = 420.0;
@@ -105,8 +106,15 @@ impl<M: GameModel> App<M> {
         scene: Option<&Scene>,
         cursor: Pos,
     ) {
-        // A dialog on top owns the pointer; the tooltip would hang over it.
-        let tip = self.palette.is_none() && !response.context_menu_opened();
+        // A window on top has the input, and the tooltip would hang over it even from a square beside it. Only a
+        // screen that puts a cursor on the map (look, aim) leaves the squares to the pointer.
+        let covered = interaction::described(self.model.screens())
+            .and_then(|top| top.root.as_ref())
+            .is_some_and(|root| root.cursor_map().is_none());
+        // egui draws the frame of a tooltip without contents too, so none is asked for.
+        if covered || self.palette.is_some() || response.context_menu_opened() {
+            return;
+        }
         let under = response
             .hover_pos()
             .map_or(cursor, |p| canvas.square_at(p, scene));
@@ -115,7 +123,7 @@ impl<M: GameModel> App<M> {
         let known = !(cell.layers.is_empty() && cell.desc.is_empty());
         let season = self.model.season();
         response.clone().on_hover_ui_at_pointer(|ui| {
-            if !tip || !known {
+            if !known {
                 return;
             }
             // The engine's own mouse-view facts when it has answered for this square. A creature's name heads
