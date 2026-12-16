@@ -1,19 +1,21 @@
-//! The server's movement mode menu, as a dialog of the shared client.
+//! A menu of commands the server offers, as a dialog of the shared client.
 use bn_client_egui::protocol::Screen;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io;
 
-/// The binding that opens the menu.
-pub(super) const OPENER: &str = "open_movement";
-/// The affordance that closes the menu without a choice.
-pub(super) const CANCEL: &str = "movement:cancel";
+/// The screen of the movement mode menu.
+pub(super) const MOVEMENT: &str = "movement";
+/// The screen of the menu of things to eat.
+pub(super) const CONSUME: &str = "consume";
+/// The affordance that closes a menu without a choice.
+pub(super) const CANCEL: &str = "choices:cancel";
 /// The affordance that takes the row clicked or focused.
-const CHOOSE: &str = "movement:choose";
-const LIST: &str = "movement:modes";
+const CHOOSE: &str = "choices:choose";
+const LIST: &str = "choices:entries";
 
 #[derive(Deserialize)]
-pub(super) struct Movement {
+pub(super) struct Choices {
     prompt: String,
     /// The id of the entry the menu opens on.
     selected: String,
@@ -29,7 +31,7 @@ struct Entry {
     action: Value,
 }
 
-impl Movement {
+impl Choices {
     pub(super) fn action(&self, id: &str) -> Option<&Value> {
         let entry = self.entries.iter().find(|e| e.id == id)?;
         Some(&entry.action)
@@ -41,8 +43,9 @@ impl Movement {
         self.entries.iter().find(bound).map(|e| e.id.as_str())
     }
 
-    /// The screens while the menu is open: the dialog over the map, without which the game would be hidden.
-    pub(super) fn screens(&self) -> io::Result<Vec<Screen>> {
+    /// The screens while the menu is open: the dialog `id` over the map, without which the game would be
+    /// hidden. The shared client keeps the focus and the place of a dialog by that id.
+    pub(super) fn screens(&self, id: &str) -> io::Result<Vec<Screen>> {
         let rows: Vec<_> = self
             .entries
             .iter()
@@ -71,7 +74,7 @@ impl Movement {
         }));
         Ok(serde_json::from_value(json!([
             {"screen_id":"map","role":"map","root":null,"affordances":[]},
-            {"screen_id":"movement","kind":"movement","role":"dialog","title":self.prompt,
+            {"screen_id":id,"kind":id,"role":"dialog","title":self.prompt,
                 "affordances":affordances,"focus":{"component_id":LIST,"row_id":self.selected},
                 "root":{"kind":"list","id":LIST,"selection":"single","activate":CHOOSE,
                     "columns":[],"rows":rows,"total":self.entries.len()}}
