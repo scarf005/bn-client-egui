@@ -157,7 +157,22 @@ fn actors(request: &Value, view: &View) -> io::Result<[String; 2]> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Press {
     player: usize,
-    delta: [i32; 3],
+    action: InputAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum InputAction {
+    Move([i32; 3]),
+    Activity(&'static str),
+}
+
+impl InputAction {
+    fn wire(self) -> Value {
+        match self {
+            Self::Move(delta) => json!({"kind":"Move","delta":delta}),
+            Self::Activity(task) => json!({"kind":"Activity","task":task}),
+        }
+    }
 }
 
 /// The bound keys that went down since the last frame. A held key counts once.
@@ -172,9 +187,31 @@ fn presses(input: &egui::InputState) -> Vec<Press> {
         _ => None,
     });
     keys.filter_map(|key| {
+        let activity = match key {
+            Key::C => Some((0, "Craft")),
+            Key::X => Some((0, "Examine")),
+            Key::K => Some((1, "Craft")),
+            Key::L => Some((1, "Examine")),
+            Key::G => Some((0, "Pickup")),
+            Key::T => Some((0, "TearCurtains")),
+            Key::F => Some((0, "Wear")),
+            Key::I => Some((1, "Pickup")),
+            Key::O => Some((1, "TearCurtains")),
+            Key::P => Some((1, "Wear")),
+            _ => None,
+        };
+        if let Some((player, task)) = activity {
+            return Some(Press {
+                player,
+                action: InputAction::Activity(task),
+            });
+        }
         KEYS.iter().enumerate().find_map(|(player, keys)| {
             let &(_, delta) = keys.iter().find(|(bound, _)| *bound == key)?;
-            Some(Press { player, delta })
+            Some(Press {
+                player,
+                action: InputAction::Move(delta),
+            })
         })
     })
     .collect()
@@ -243,7 +280,7 @@ impl<F: FnMut(&Value) -> io::Result<Reply>> Worker<F> {
                 json!({"op":"Submit","session":view.session,"epoch":view.epoch,
                     "actor":self.actors[press.player],"expect_revision":view.revision,
                     "request":format!("coop-{sent}"),
-                    "action":{"kind":"Move","delta":press.delta}})
+                    "action":press.action.wire()})
             });
             {
                 let mut latest = self.latest.lock().unwrap();
@@ -603,11 +640,11 @@ mod tests {
 
     const EAST: Press = Press {
         player: 0,
-        delta: [1, 0, 0],
+        action: InputAction::Move([1, 0, 0]),
     };
     const NORTH: Press = Press {
         player: 1,
-        delta: [0, -1, 0],
+        action: InputAction::Move([0, -1, 0]),
     };
 
     #[test]

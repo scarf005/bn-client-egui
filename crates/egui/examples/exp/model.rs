@@ -54,6 +54,8 @@ struct Readout {
 
 #[derive(Deserialize)]
 struct Frame {
+    #[serde(default)]
+    menus: BTreeMap<String, choices::Choices>,
     readouts: BTreeMap<String, Readout>,
     history: Vec<[String; 2]>,
     bearings: Vec<[String; 3]>,
@@ -907,8 +909,15 @@ impl ExpGameModel {
 
     /// The menu that the binding with this id opens, and the id of its screen. That is no command, and a
     /// binding with a command of its own opens none.
-    fn opened_by(&self, id: &str) -> Option<(&'static str, &choices::Choices)> {
+    fn opened_by(&self, id: &str) -> Option<(&str, &choices::Choices)> {
         let frame = &self.scene.frame;
+        if let Some((key, menu)) = frame.menus.get_key_value(id) {
+            return (!frame
+                .bindings
+                .iter()
+                .any(|b| b.id == id && b.action.is_some()))
+            .then_some((key, menu));
+        }
         let (screen, menu) = match id {
             "open_movement" => (choices::MOVEMENT, &frame.movement),
             "eat" => (choices::CONSUME, &frame.consume),
@@ -925,7 +934,7 @@ impl ExpGameModel {
             choices::MOVEMENT => self.scene.frame.movement.as_ref(),
             choices::CONSUME => self.scene.frame.consume.as_ref(),
             choices::GAME_OVER => self.scene.frame.game_over.as_ref(),
-            _ => None,
+            key => self.scene.frame.menus.get(key),
         }
     }
 
@@ -2434,6 +2443,31 @@ mod tests {
             ..InvokeArgs::default()
         };
         model.invoke_affordance(&affordance, args)
+    }
+
+    #[test]
+    fn an_engine_dialog_sends_the_selected_action_and_can_be_cancelled() {
+        let mut bench = Bench::with_menu();
+        let action = json!({"kind":"CraftItem","recipe":"test","component":"material"});
+        let frame = &mut Arc::get_mut(&mut bench.model.scene).unwrap().frame;
+        frame.menus.insert(
+            "recipes".into(),
+            serde_json::from_value(json!({
+                "prompt":"Choose","selected":"test","entries":[
+                    {"id":"test","name":"Test","keys":["a"],"action":action}]
+            }))
+            .unwrap(),
+        );
+        frame.bindings.push(Binding {
+            id: "recipes".into(),
+            name: "Choose".into(),
+            keys: vec!["v".into()],
+            action: None,
+        });
+        assert!(bench.model.press("v") && bench.model.press("ESC"));
+        assert!(bench.sent().is_empty());
+        assert!(bench.model.press("v") && bench.model.press("a"));
+        assert_eq!(bench.sent(), [submitted(1, action)]);
     }
 
     #[test]
