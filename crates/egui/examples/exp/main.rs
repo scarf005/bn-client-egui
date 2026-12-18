@@ -1,6 +1,7 @@
 //! An independent protocol-v1 client. The server is an executable, never a linked library.
 mod menu;
 mod model;
+mod party;
 use clap::Parser;
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,9 @@ struct Options {
     /// Show the route to a clicked square first. A second click there walks it, a right click clears it.
     #[arg(long)]
     preview_route: bool,
+    /// Play with two players at this keyboard. --scenario is then a whole OpenParty request.
+    #[arg(long, conflicts_with_all = ["menu", "state", "mods", "preview_route"])]
+    coop: bool,
 }
 
 impl Options {
@@ -44,6 +48,7 @@ impl Options {
 enum Start {
     Game(Box<model::ExpGameModel>),
     Menu(menu::Descriptor),
+    Party(party::Party),
 }
 
 /// The running game, drawn with the tiles of the BN checkout at `bn_root` if there is one.
@@ -71,6 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     let start = match &args.menu {
         Some(path) => Start::Menu(menu::Descriptor::load(path)?),
+        None if args.coop => Start::Party(party::Party::open(&server, &args.scenario)?),
         None => {
             let model = model::ExpGameModel::load(model::GameFiles {
                 server: &server,
@@ -80,8 +86,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Start::Game(Box::new(model.with_route_preview(args.preview_route)))
         }
     };
+    let title = match &start {
+        Start::Party(party) => party.title(),
+        _ => "Cataclysm-exp".to_owned(),
+    };
     eframe::run_native(
-        "Cataclysm-exp",
+        &title,
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 960.0]),
             ..Default::default()
@@ -99,6 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                     Box::new(menu.with_route_preview(args.preview_route))
                 }
+                Start::Party(party) => Box::new(party),
             })
         }),
     )?;
@@ -143,5 +154,22 @@ mod tests {
         assert!(parse(&["--preview-route"]).unwrap().preview_route);
         let menu = parse(&["--menu", "/menu.json", "--preview-route"]);
         assert!(menu.unwrap().preview_route);
+    }
+
+    #[test]
+    fn coop_takes_no_save_mods_menu_or_route_preview() {
+        assert!(!parse(&[]).unwrap().coop);
+        assert!(parse(&["--coop"]).unwrap().coop);
+        assert!(parse(&["--coop", "--bn-root", "/bn"]).unwrap().coop);
+        for extra in [
+            &["--state", "/a.state"][..],
+            &["--mod", "/a"],
+            &["--menu", "/menu.json"],
+            &["--preview-route"],
+        ] {
+            let args = [&["--coop"][..], extra].concat();
+            let error = parse(&args).err().expect("a conflict");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
     }
 }
